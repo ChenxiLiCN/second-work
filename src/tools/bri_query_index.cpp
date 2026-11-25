@@ -12,6 +12,9 @@
 #ifndef HINSCAN_CACHE_MIB
 #define HINSCAN_CACHE_MIB 32
 #endif
+#ifndef HINSCAN_REVERSE_WITNESS
+#define HINSCAN_REVERSE_WITNESS 0
+#endif
 
 // Always a first-path query: no FLI, class index, similarity file, or query
 // result is read or persisted. Only the schema-independent BRI is persistent.
@@ -39,7 +42,8 @@ int main(int argc, char** argv) {
         const auto built = Clock::now();
         const auto result = hinscan::run_pscan_on_fli(factor, threshold, pscan_mu,
             HINSCAN_CACHE_MIB * 1024ULL * 1024, nullptr, nullptr, true,
-            static_cast<hinscan::BlockExecutionMode>(HINSCAN_BLOCK_MODE));
+            static_cast<hinscan::BlockExecutionMode>(HINSCAN_BLOCK_MODE),
+            HINSCAN_REVERSE_WITNESS != 0);
         const auto queried = Clock::now();
         hinscan::write_pscan_on_fli_results(argv[5], argv[3], mu, result);
         const auto saved = Clock::now();
@@ -168,6 +172,10 @@ int main(int argc, char** argv) {
                   << "witness_count_hits=" << q.adaptive_cache.witness_count_hits << '\n'
                   << "witness_counts_built=" << q.adaptive_cache.witness_counts_built << '\n'
                   << "witness_entries_read=" << q.adaptive_cache.witness_entries_read << '\n'
+                  << "reverse_witness=" << HINSCAN_REVERSE_WITNESS << '\n'
+                  << "reverse_witness_units=" << q.adaptive_cache.reverse_witness_units << '\n'
+                  << "reverse_witness_completions=" << q.adaptive_cache.reverse_witness_completions << '\n'
+                  << "reverse_witness_hits=" << q.adaptive_cache.reverse_witness_hits << '\n'
                   << "witness_bitmap_bytes=" << q.adaptive_cache.witness_bitmap_bytes << '\n'
                   << "witness_bitmap_build_ms=" << q.adaptive_cache.witness_bitmap_build_ms << '\n'
                   << "witness_bitmap_build_entries=" << q.adaptive_cache.witness_bitmap_build_entries << '\n'

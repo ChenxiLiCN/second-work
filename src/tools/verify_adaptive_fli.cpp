@@ -93,10 +93,56 @@ void compare(const PscanOnFliResult& a, const PscanOnFliResult& b) {
     require(a.noncore_clusters == b.noncore_clusters, "membership mismatch");
     require(a.roles == b.roles, "role mismatch");
 }
+
+void verify_reverse_witness_counts(const std::filesystem::path& dir) {
+    std::filesystem::create_directories(dir/"edge");
+    {
+        // Vertex 0 has three neighbors. One neighbor has a long witness
+        // posting with most of its vertices outside that neighborhood.
+        std::ofstream schema(dir/"base.txt"), relation(dir/"edge/0.txt");
+        const unsigned edges = 993 + 3 + 30 + 1;
+        schema << "2\nA 1025\nB 4\n1\n0 1 " << edges << '\n';
+        relation << "0 1 " << edges << "\n1 0\n0 2\n1 2\n2 2\n1024 3\n";
+        for (unsigned v=32; v<1024; ++v) relation << v << " 0\n";
+        for (unsigned v=2; v<32; ++v) relation << v << " 1\n";
+    }
+    const auto graph = HinGraph::load(dir);
+    const auto path = parse_meta_path(graph,"A-B-A");
+    const auto factor = FactorIndex::build(graph,path);
+    const auto expected = oracle_neighborhoods(graph,path);
+    ExactNeighborhoodCache control(factor,0,true,true,false,true);
+    ExactNeighborhoodCache reverse(factor,0,true,true,false,true,false,false,false,true);
+    auto check = [&](VertexId left, VertexId right, std::uint64_t required) {
+        const bool answer = common(expected[left],expected[right]) >= required;
+        require(control.check(right,required)==answer, "control witness mismatch");
+        require(reverse.check(right,required)==answer, "reverse witness mismatch");
+    };
+    control.activate(0);
+    reverse.activate(0);
+    check(0,2,4);
+    require(reverse.stats().reverse_witness_units>0 &&
+            reverse.stats().reverse_witness_completions==0, "expected partial reverse sweep");
+    require(reverse.stats().reverse_witness_units*4<=control.stats().witness_entries_read,
+            "reverse sweep exceeded its work allowance");
+    control.activate(0);
+    reverse.activate(0);
+    check(0,1,3);
+    require(reverse.stats().reverse_witness_completions==1 &&
+            reverse.stats().reverse_witness_hits>0, "long posting did not trigger a completed sweep");
+    require(reverse.stats().reverse_witness_units + reverse.stats().witness_entries_read
+            < control.stats().witness_entries_read, "completed sweep did not avoid the long posting");
+    check(0,1024,1);
+    control.activate(1024);
+    reverse.activate(1024);
+    check(1024,1,1);
+    check(1024,0,1);
+    require(reverse.stats().reverse_witness_completions==2, "new active row did not restart sweep");
+}
 }
 int main(int argc, char** argv) {
     try {
         if (argc != 2) throw std::invalid_argument("Usage: verify_adaptive_fli <fixture-output-directory>");
+        verify_reverse_witness_counts(std::filesystem::path(argv[1])/"reverse-witness");
         std::uint64_t predicates=0, cluster_cases=0, evictions=0, bitmap_checks=0, list_checks=0;
         std::uint64_t streaming_checks=0, pair_bound_hits=0, equal_factor_checks=0;
         std::uint64_t witness_accepts=0, witness_rejects=0, witness_hits=0;
@@ -248,6 +294,14 @@ int main(int argc, char** argv) {
                         compare(run_pscan_on_fli(factor,eps,mu,budget,nullptr,nullptr,true,BlockExecutionMode::LazyNoWitness),reference);
                         compare(run_pscan_on_fli(factor,eps,mu,budget,nullptr,nullptr,true,BlockExecutionMode::LazyAlwaysExclusion),reference);
                         const auto fresh=run_pscan_on_fli(factor,eps,mu,budget,nullptr,nullptr,true,BlockExecutionMode::CoreConnectivity);
+                        const auto reverse=run_pscan_on_fli(factor,eps,mu,budget,nullptr,nullptr,true,
+                                                           BlockExecutionMode::CoreConnectivity,true);
+                        compare(reverse,reference);
+                        require(reverse.stats.exact_similarity_checks==fresh.stats.exact_similarity_checks,
+                                "reverse witness counts changed the similarity request sequence size");
+                        require(reverse.stats.adaptive_cache.reverse_witness_units*4<=
+                                fresh.stats.adaptive_cache.witness_entries_read,
+                                "reverse cluster sweep exceeded its work allowance");
                         compare(fresh,reference);
                         const auto single=run_pscan_on_fli(factor,eps,mu,budget,nullptr,nullptr,true,BlockExecutionMode::CoreSinglePass);
                         compare(single,reference);
@@ -286,7 +340,7 @@ int main(int argc, char** argv) {
                         require(fresh.stats.block_core_vertices>=old.stats.block_core_vertices,
                                 "connectivity certificate lost old cores");
                         if (fresh.stats.block_core_vertices>old.stats.block_core_vertices) ++new_core_cases;
-                        cluster_cases += 18;
+                        cluster_cases += 19;
                     }
                 }
                 std::cout << "fixture=" << fixture << " path=" << specification << " passed\n";

@@ -490,7 +490,8 @@ public:
                    const FingerprintNeighborhoodIndex* fingerprint_index,
                    const BudgetedSimilarityIndex* budgeted_index,
                    bool adaptive_neighborhoods,
-                   BlockExecutionMode block_mode)
+                   BlockExecutionMode block_mode,
+                   bool reverse_witness_counts)
         : index_(index),
           threshold_(threshold),
           mu_(mu),
@@ -517,7 +518,7 @@ public:
                     block_mode == BlockExecutionMode::CoreConnectivity,
                 block_mode == BlockExecutionMode::CoreSinglePass || block_mode == BlockExecutionMode::CoreSinglePassLean || block_mode == BlockExecutionMode::CoreAnchor || block_mode == BlockExecutionMode::CoreResumable,
                 block_mode == BlockExecutionMode::CoreSinglePassLean || block_mode == BlockExecutionMode::CoreAnchor || block_mode == BlockExecutionMode::CoreResumable,
-                block_mode == BlockExecutionMode::CoreResumable);
+                block_mode == BlockExecutionMode::CoreResumable, reverse_witness_counts);
         if (block_mode == BlockExecutionMode::CoreAnchor)
             anchor_filter_=std::make_unique<AnchorFilter>(index,neighborhood_cache_bytes/8);
         stats_.timestamp_workspace_bytes = similarity_workspace_.bytes();
@@ -1162,14 +1163,20 @@ PscanOnFliResult run_pscan_on_fli(const FactorIndex& index,
                                   const BudgetedSimilarityIndex*
                                       budgeted_index,
                                   bool adaptive_neighborhoods,
-                                  BlockExecutionMode block_mode) {
+                                  BlockExecutionMode block_mode,
+                                  bool reverse_witness_counts) {
     if (mu == 0) {
         throw std::invalid_argument("mu must be positive");
+    }
+    if (reverse_witness_counts &&
+        (!adaptive_neighborhoods || block_mode != BlockExecutionMode::CoreConnectivity)) {
+        throw std::invalid_argument("reverse witness counts require adaptive mode 9");
     }
     // Larger thresholds all mean no core; cap before signed internal counters.
     const auto effective_mu = std::min(mu, index.vertex_count() + 1);
     return PscanExecution(index, threshold, effective_mu, neighborhood_cache_bytes,
-                          fingerprint_index, budgeted_index, adaptive_neighborhoods, block_mode)
+                          fingerprint_index, budgeted_index, adaptive_neighborhoods, block_mode,
+                          reverse_witness_counts)
         .run();
 }
 

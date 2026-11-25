@@ -23,6 +23,8 @@ struct ExactNeighborhoodCacheStats {
     double factor_sharing_ms = 0;
     std::uint64_t witness_bound_checks = 0, witness_bound_accepts = 0, witness_bound_rejects = 0;
     std::uint64_t witness_count_hits = 0, witness_counts_built = 0, witness_entries_read = 0;
+    std::uint64_t reverse_witness_units = 0, reverse_witness_completions = 0;
+    std::uint64_t reverse_witness_hits = 0;
     std::uint64_t witness_bitmap_bytes = 0, witness_bitmap_build_entries = 0;
     std::uint64_t witness_bitmap_checks = 0, witness_bitmap_words = 0;
     double witness_bitmap_build_ms = 0;
@@ -47,7 +49,7 @@ public:
                            bool witness_bounds = false, bool pressure_only = false,
                            bool witness_bitmaps = false, bool witness_exclusion = false,
                            bool single_pass = false, bool lean_workspaces = false,
-                           bool resumable = false);
+                           bool resumable = false, bool reverse_witness_counts = false);
     void activate(VertexId vertex);
     bool check(VertexId right, std::uint64_t required);
     const ExactNeighborhoodCacheStats& stats() const { return stats_; }
@@ -95,6 +97,15 @@ private:
     std::vector<std::uint64_t> witness_counts_;
     std::vector<std::uint32_t> witness_epochs_;
     std::uint32_t witness_epoch_ = 0;
+    bool reverse_witness_counts_ = false;
+    struct WitnessSweep {
+        std::size_t next_word = 0, next_witness = 0, remainder = 0;
+        std::uint64_t bits = 0;
+        const std::vector<VertexId>* witnesses = nullptr;
+        bool complete = false;
+    };
+    WitnessSweep witness_sweep_;
+    bool advance_witness_sweep(std::size_t proposed_posting_entries);
     std::vector<std::unique_ptr<Row>> witness_rows_;
     std::vector<bool> witness_prepared_;
     std::uint64_t witness_bitmap_budget_ = 0;

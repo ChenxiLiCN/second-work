@@ -67,7 +67,8 @@ ExactNeighborhoodCache::ExactNeighborhoodCache(const FactorIndex& index,
                                                std::uint64_t byte_budget,
                                                bool witness_bounds, bool pressure_only,
                                                bool witness_bitmaps, bool witness_exclusion,
-                                               bool single_pass, bool lean_workspaces, bool resumable)
+                                               bool single_pass, bool lean_workspaces, bool resumable,
+                                               bool reverse_witness_counts)
     : index_(index), budget_(byte_budget), rows_(index.vertex_count()),
       previous_(index.vertex_count(), missing), next_(index.vertex_count(), missing),
       scratch_((index.vertex_count() + 63) / 64, 0), active_(scratch_.size(), 0) {
@@ -83,6 +84,9 @@ ExactNeighborhoodCache::ExactNeighborhoodCache(const FactorIndex& index,
     witness_bounds_ = witness_bounds && !single_pass_;
     pressure_only_ = pressure_only;
     witness_exclusion_ = witness_exclusion;
+    reverse_witness_counts_ = reverse_witness_counts;
+    if (reverse_witness_counts_ && (!witness_bounds_ || witness_bitmaps))
+        throw std::invalid_argument("reverse witness counts require list-based witness bounds");
     if (witness_bitmaps) {
         witness_rows_.resize(index.center_count());
         witness_prepared_.resize(index.center_count(), false);
@@ -392,10 +396,14 @@ const ExactNeighborhoodCache::Row& ExactNeighborhoodCache::admit(
 void ExactNeighborhoodCache::activate(VertexId v) {
     ++stats_.activation_calls;
     if (witness_bounds_ && active_vertex_ != canonical_[v]) {
-        if (++witness_epoch_ == 0) {
+        // Reserve the preceding odd tag for partial counts in sweep mode.
+        const auto step = reverse_witness_counts_ ? 2U : 1U;
+        witness_epoch_ += step;
+        if (witness_epoch_ == 0) {
             std::fill(witness_epochs_.begin(), witness_epochs_.end(), 0);
-            witness_epoch_ = 1;
+            witness_epoch_ = step;
         }
+        if (reverse_witness_counts_) witness_sweep_ = {};
     }
     active_vertex_ = canonical_[v];
     const auto& row = get(v);
@@ -424,6 +432,50 @@ void ExactNeighborhoodCache::activate(VertexId v) {
                 active_[row.ids[i]] = row.words[i];
         }
     }
+}
+
+bool ExactNeighborhoodCache::advance_witness_sweep(std::size_t proposed_posting_entries) {
+    auto& sweep = witness_sweep_;
+    constexpr std::size_t posting_units_per_reverse_unit = 4;
+    sweep.remainder += proposed_posting_entries % posting_units_per_reverse_unit;
+    auto units = proposed_posting_entries / posting_units_per_reverse_unit +
+                 sweep.remainder / posting_units_per_reverse_unit;
+    sweep.remainder %= posting_units_per_reverse_unit;
+    const auto partial_epoch = witness_epoch_ - 1;
+    const auto has_witness = [&] {
+        return sweep.witnesses && sweep.next_witness < sweep.witnesses->size();
+    };
+    const auto has_work = [&] {
+        return has_witness() || sweep.bits != 0 || sweep.next_word < active_.size();
+    };
+    while (units != 0 && has_work()) {
+        if (has_witness()) {
+            const auto w = (*sweep.witnesses)[sweep.next_witness++];
+            auto& tag = witness_epochs_[w];
+            if (tag != witness_epoch_) {
+                if (tag != partial_epoch) {
+                    tag = partial_epoch;
+                    witness_counts_[w] = 0;
+                }
+                ++witness_counts_[w];
+            }
+        } else if (sweep.bits != 0) {
+            const auto vertex = static_cast<VertexId>((sweep.next_word - 1) * 64 +
+                                                      lowest_bit(sweep.bits));
+            sweep.bits &= sweep.bits - 1;
+            sweep.witnesses = &index_.witnesses(vertex);
+            sweep.next_witness = 0;
+        } else {
+            sweep.bits = active_[sweep.next_word++];
+        }
+        --units;
+        ++stats_.reverse_witness_units;
+    }
+    if (!has_work()) {
+        sweep.complete = true;
+        ++stats_.reverse_witness_completions;
+    }
+    return sweep.complete;
 }
 
 std::uint64_t ExactNeighborhoodCache::count_witness(VertexId w) {
@@ -528,17 +580,24 @@ bool ExactNeighborhoodCache::check(VertexId right, std::uint64_t required) {
                 ++stats_.witness_count_hits;
             } else {
                 HIN_PROFILE_SCOPE(WitnessCount);
-                if (witness_rows_.empty()) {
+                if (reverse_witness_counts_ && (witness_sweep_.complete ||
+                    advance_witness_sweep(index_.posting(w).size()))) {
+                    // A completed sweep has counted every active vertex.
+                    // Untouched witnesses have zero count for this activation.
+                    if (witness_epochs_[w] != witness_epoch_ - 1) witness_counts_[w] = 0;
+                    ++stats_.reverse_witness_hits;
+                } else if (witness_rows_.empty()) {
                     std::uint64_t count = 0;
                     const auto& posting = index_.posting(w);
                     for (const auto v : posting) count += (active_[v >> 6U] >> (v & 63U)) & 1U;
                     witness_counts_[w] = count;
                     stats_.witness_entries_read += posting.size();
+                    ++stats_.witness_counts_built;
                 } else {
                     witness_counts_[w] = count_witness(w);
+                    ++stats_.witness_counts_built;
                 }
                 witness_epochs_[w] = witness_epoch_;
-                ++stats_.witness_counts_built;
             }
             lower = std::max(lower, witness_counts_[w]);
             if (witness_exclusion_) {
