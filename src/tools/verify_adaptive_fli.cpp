@@ -94,6 +94,51 @@ void compare(const PscanOnFliResult& a, const PscanOnFliResult& b) {
     require(a.roles == b.roles, "role mismatch");
 }
 
+void verify_witness_prefix(const std::filesystem::path& dir) {
+    std::filesystem::create_directories(dir/"edge");
+    {
+        // Two neighborhoods overlap only at vertices 0 and 1. The first
+        // posting for vertex 1 begins with one hit followed by 128 misses.
+        std::ofstream schema(dir/"base.txt"), relation(dir/"edge/0.txt");
+        schema << "2\nA 256\nB 3\n1\n0 1 258\n";
+        relation << "0 1 258\n1 0\n0 1\n0 2\n1 2\n";
+        for (unsigned v=2; v<128; ++v) relation << v << " 1\n";
+        for (unsigned v=128; v<256; ++v) relation << v << " 0\n";
+    }
+    const auto graph = HinGraph::load(dir);
+    const auto path = parse_meta_path(graph,"A-B-A");
+    const auto factor = FactorIndex::build(graph,path);
+    const auto expected = oracle_neighborhoods(graph,path);
+    ExactNeighborhoodCache cache(factor,0,true,true,false,true,false,false,false,false,true);
+    auto check = [&](VertexId left, VertexId right, std::uint64_t required) {
+        require(cache.check(right,required)==(common(expected[left],expected[right])>=required),
+                "witness prefix changed similarity decision");
+    };
+    cache.activate(0);
+    check(0,1,100); // 31 misses suffice. The 32nd entry reaches that threshold.
+    const auto first = cache.stats().witness_entries_read;
+    require(first==32 && cache.stats().witness_prefix_stops==1,
+            "expected rejection at the end of the first chunk");
+    cache.activate(0);
+    check(0,1,100);
+    require(cache.stats().witness_entries_read==first,
+            "repeated rejection read the posting again");
+    check(0,1,99); // The saved prefix is one miss short of rejecting.
+    require(cache.stats().witness_entries_read==64 && cache.stats().witness_prefix_resumes==1,
+            "lower threshold did not resume the incomplete posting");
+    check(0,1,2); // Full posting is one miss short of rejecting. The pair is similar.
+    require(cache.stats().witness_entries_read==131 && cache.stats().witness_prefix_resumes==2,
+            "exact fallback did not finish the suffix and process the second witness");
+    cache.activate(1);
+    check(1,0,100);
+    require(cache.stats().witness_entries_read==163 && cache.stats().witness_prefix_stops==3,
+            "switching active vertices did not reset the posting cursor");
+    cache.activate(0);
+    check(0,1,2);
+    require(cache.stats().witness_entries_read==294,
+            "returning to a previous active vertex reused stale counts");
+}
+
 void verify_reverse_witness_counts(const std::filesystem::path& dir) {
     std::filesystem::create_directories(dir/"edge");
     {
@@ -142,6 +187,7 @@ void verify_reverse_witness_counts(const std::filesystem::path& dir) {
 int main(int argc, char** argv) {
     try {
         if (argc != 2) throw std::invalid_argument("Usage: verify_adaptive_fli <fixture-output-directory>");
+        verify_witness_prefix(std::filesystem::path(argv[1])/"witness-prefix");
         verify_reverse_witness_counts(std::filesystem::path(argv[1])/"reverse-witness");
         std::uint64_t predicates=0, cluster_cases=0, evictions=0, bitmap_checks=0, list_checks=0;
         std::uint64_t streaming_checks=0, pair_bound_hits=0, equal_factor_checks=0;
@@ -294,6 +340,14 @@ int main(int argc, char** argv) {
                         compare(run_pscan_on_fli(factor,eps,mu,budget,nullptr,nullptr,true,BlockExecutionMode::LazyNoWitness),reference);
                         compare(run_pscan_on_fli(factor,eps,mu,budget,nullptr,nullptr,true,BlockExecutionMode::LazyAlwaysExclusion),reference);
                         const auto fresh=run_pscan_on_fli(factor,eps,mu,budget,nullptr,nullptr,true,BlockExecutionMode::CoreConnectivity);
+                        const auto prefix=run_pscan_on_fli(factor,eps,mu,budget,nullptr,nullptr,true,
+                                                          BlockExecutionMode::CoreConnectivity,false,true);
+                        compare(prefix,reference);
+                        require(prefix.stats.exact_similarity_checks==fresh.stats.exact_similarity_checks,
+                                "witness prefix changed the number of similarity requests");
+                        require(prefix.stats.adaptive_cache.witness_entries_read<=
+                                fresh.stats.adaptive_cache.witness_entries_read,
+                                "witness prefix increased posting visits");
                         const auto reverse=run_pscan_on_fli(factor,eps,mu,budget,nullptr,nullptr,true,
                                                            BlockExecutionMode::CoreConnectivity,true);
                         compare(reverse,reference);
@@ -340,7 +394,7 @@ int main(int argc, char** argv) {
                         require(fresh.stats.block_core_vertices>=old.stats.block_core_vertices,
                                 "connectivity certificate lost old cores");
                         if (fresh.stats.block_core_vertices>old.stats.block_core_vertices) ++new_core_cases;
-                        cluster_cases += 19;
+                        cluster_cases += 20;
                     }
                 }
                 std::cout << "fixture=" << fixture << " path=" << specification << " passed\n";

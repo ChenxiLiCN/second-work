@@ -68,7 +68,7 @@ ExactNeighborhoodCache::ExactNeighborhoodCache(const FactorIndex& index,
                                                bool witness_bounds, bool pressure_only,
                                                bool witness_bitmaps, bool witness_exclusion,
                                                bool single_pass, bool lean_workspaces, bool resumable,
-                                               bool reverse_witness_counts)
+                                               bool reverse_witness_counts, bool witness_prefix)
     : index_(index), budget_(byte_budget), rows_(index.vertex_count()),
       previous_(index.vertex_count(), missing), next_(index.vertex_count(), missing),
       scratch_((index.vertex_count() + 63) / 64, 0), active_(scratch_.size(), 0) {
@@ -87,6 +87,11 @@ ExactNeighborhoodCache::ExactNeighborhoodCache(const FactorIndex& index,
     reverse_witness_counts_ = reverse_witness_counts;
     if (reverse_witness_counts_ && (!witness_bounds_ || witness_bitmaps))
         throw std::invalid_argument("reverse witness counts require list-based witness bounds");
+    if (witness_prefix) {
+        if (!witness_bounds_ || !witness_exclusion_ || witness_bitmaps || reverse_witness_counts_)
+            throw std::invalid_argument("witness prefix requires list-based exclusion");
+        witness_prefix_offsets_.resize(index.center_count());
+    }
     if (witness_bitmaps) {
         witness_rows_.resize(index.center_count());
         witness_prepared_.resize(index.center_count(), false);
@@ -478,6 +483,42 @@ bool ExactNeighborhoodCache::advance_witness_sweep(std::size_t proposed_posting_
     return sweep.complete;
 }
 
+void ExactNeighborhoodCache::count_witness_prefix(VertexId witness, std::uint64_t missing_limit) {
+    const auto& posting = index_.posting(witness);
+    auto& count = witness_counts_[witness];
+    auto& offset = witness_prefix_offsets_[witness];
+    auto& epoch = witness_epochs_[witness];
+    if (epoch != witness_epoch_) {
+        epoch = witness_epoch_;
+        count = 0;
+        offset = 0;
+    } else if (offset == posting.size()) {
+        ++stats_.witness_count_hits;
+        return;
+    }
+    if (offset - count >= missing_limit) return;
+
+    HIN_PROFILE_SCOPE(WitnessCount);
+    const std::size_t initial = offset;
+    std::size_t scanned = initial;
+    constexpr std::size_t chunk_size = 32;
+    while (scanned < posting.size() && scanned - count < missing_limit) {
+        // If even all remaining entries being misses cannot prove rejection,
+        // count the whole suffix with the original branchless inner loop.
+        const auto end = posting.size() - count < missing_limit ? posting.size() :
+            scanned + std::min(chunk_size, posting.size() - scanned);
+        for (; scanned < end; ++scanned) {
+            const auto v = posting[scanned];
+            count += (active_[v >> 6U] >> (v & 63U)) & 1U;
+        }
+    }
+    offset = static_cast<std::uint32_t>(scanned);
+    stats_.witness_entries_read += scanned - initial;
+    if (initial != 0) ++stats_.witness_prefix_resumes;
+    if (scanned == posting.size()) ++stats_.witness_counts_built;
+    else ++stats_.witness_prefix_stops;
+}
+
 std::uint64_t ExactNeighborhoodCache::count_witness(VertexId w) {
     const auto& posting = index_.posting(w);
     if (!witness_rows_.empty() && !witness_prepared_[w]) {
@@ -569,14 +610,18 @@ bool ExactNeighborhoodCache::check(VertexId right, std::uint64_t required) {
     // N(right) is the UNION of its nonempty witness postings. For the fixed
     // active N(left), max |N(left) intersect S(w)| is a lower bound and their
     // SUM is an upper bound. Overlap is never counted as a lower bound.
-    // Each posting count is exact and reused only while the active row agrees.
+    // Only exact counts reach the sum. An incomplete prefix proves exclusion.
     if (witness_bounds_ && (!pressure_only_ || pressure) &&
         !index_.witnesses(right_vertex).empty()) {
         HIN_PROFILE_SCOPE(WitnessBounds);
         ++stats_.witness_bound_checks;
         std::uint64_t lower = 0, upper = 0;
+        const auto right_degree = index_.degree(right_vertex);
+        const auto missing_limit = right_degree >= required ? right_degree - required + 1 : 0;
         for (const auto w : index_.witnesses(right_vertex)) {
-            if (witness_epochs_[w] == witness_epoch_) {
+            if (!witness_prefix_offsets_.empty()) {
+                count_witness_prefix(w, missing_limit);
+            } else if (witness_epochs_[w] == witness_epoch_) {
                 ++stats_.witness_count_hits;
             } else {
                 HIN_PROFILE_SCOPE(WitnessCount);
@@ -604,9 +649,11 @@ bool ExactNeighborhoodCache::check(VertexId right, std::uint64_t required) {
                 // S(w) is a subset of N[right]. Its members outside N[left]
                 // are distinct missing neighbors, even if other witnesses
                 // overlap. One witness alone can certify dissimilarity.
-                const auto missing = index_.posting(w).size() - witness_counts_[w];
+                const auto scanned = witness_prefix_offsets_.empty() ?
+                    index_.posting(w).size() : witness_prefix_offsets_[w];
+                const auto missing = scanned - witness_counts_[w];
                 const auto exclusion_upper = std::min(index_.degree(active_vertex_),
-                                                       index_.degree(right_vertex) - missing);
+                                                       right_degree - missing);
                 if (exclusion_upper < required) {
                     ++stats_.witness_exclusion_rejects;
                     ++stats_.witness_bound_rejects;
@@ -614,10 +661,10 @@ bool ExactNeighborhoodCache::check(VertexId right, std::uint64_t required) {
                     return false;
                 }
             }
-            upper = std::min(index_.degree(right_vertex), upper + witness_counts_[w]);
+            upper = std::min(right_degree, upper + witness_counts_[w]);
             if (lower >= required) {
                 ++stats_.witness_bound_accepts;
-                remember(lower, std::min(index_.degree(active_vertex_), index_.degree(right_vertex)));
+                remember(lower, std::min(index_.degree(active_vertex_), right_degree));
                 return true;
             }
         }
@@ -749,7 +796,7 @@ std::uint64_t ExactNeighborhoodCache::workspace_bytes() const {
     return rows_.capacity() * sizeof(std::unique_ptr<Row>) +
            (previous_.capacity() + next_.capacity() + touched_.capacity() + canonical_.capacity() + active_touched_.capacity()) * sizeof(VertexId) +
            (scratch_.capacity() + active_.capacity() + witness_counts_.capacity()) * sizeof(std::uint64_t) +
-           witness_epochs_.capacity() * sizeof(std::uint32_t) +
+           (witness_epochs_.capacity() + witness_prefix_offsets_.capacity()) * sizeof(std::uint32_t) +
            witness_rows_.capacity() * sizeof(std::unique_ptr<Row>) +
            (witness_prepared_.capacity() + 7) / 8;
 }
