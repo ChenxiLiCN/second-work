@@ -26,6 +26,7 @@ struct ExactNeighborhoodCacheStats {
     std::uint64_t reverse_witness_units = 0, reverse_witness_completions = 0;
     std::uint64_t reverse_witness_hits = 0;
     std::uint64_t witness_prefix_stops = 0, witness_prefix_resumes = 0;
+    std::uint64_t witness_reuse_checks = 0, witness_reuse_rejects = 0;
     std::uint64_t witness_bitmap_bytes = 0, witness_bitmap_build_entries = 0;
     std::uint64_t witness_bitmap_checks = 0, witness_bitmap_words = 0;
     double witness_bitmap_build_ms = 0;
@@ -51,7 +52,7 @@ public:
                            bool witness_bitmaps = false, bool witness_exclusion = false,
                            bool single_pass = false, bool lean_workspaces = false,
                            bool resumable = false, bool reverse_witness_counts = false,
-                           bool witness_prefix = false);
+                           bool witness_prefix = false, bool witness_reuse = false);
     void activate(VertexId vertex);
     bool check(VertexId right, std::uint64_t required);
     const ExactNeighborhoodCacheStats& stats() const { return stats_; }
@@ -101,6 +102,7 @@ private:
     std::uint32_t witness_epoch_ = 0;
     // Allocated only for prefix stopping. Counts and offsets share an epoch.
     std::vector<std::uint32_t> witness_prefix_offsets_;
+    std::vector<VertexId> witness_reuse_anchors_;
     void count_witness_prefix(VertexId witness, std::uint64_t missing_limit);
     bool reverse_witness_counts_ = false;
     struct WitnessSweep {

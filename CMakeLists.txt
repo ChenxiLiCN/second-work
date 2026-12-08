@@ -162,6 +162,12 @@ target_compile_definitions(bri_query_core_witness_prefix PRIVATE HINSCAN_BLOCK_M
 target_link_libraries(bri_query_core_witness_prefix PRIVATE pscan_on_fli_core)
 set_target_properties(bri_query_core_witness_prefix PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+add_executable(bri_query_core_witness_reuse src/tools/bri_query_index.cpp)
+target_compile_definitions(bri_query_core_witness_reuse PRIVATE
+    HINSCAN_BLOCK_MODE=9 HINSCAN_WITNESS_PREFIX=1 HINSCAN_WITNESS_REUSE=1)
+target_link_libraries(bri_query_core_witness_reuse PRIVATE pscan_on_fli_core)
+set_target_properties(bri_query_core_witness_reuse PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 add_executable(bri_query_regions src/tools/bri_query_regions.cpp)
 add_executable(bri_query_core_single_pass src/tools/bri_query_index.cpp)
 add_executable(bri_query_core_lean src/tools/bri_query_index.cpp)

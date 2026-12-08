@@ -109,7 +109,8 @@ PscanOnFliResult run_pscan_on_fli(const FactorIndex& index,
                                   bool adaptive_neighborhoods = true,
                                   BlockExecutionMode block_mode = BlockExecutionMode::Disabled,
                                   bool reverse_witness_counts = false,
-                                  bool witness_prefix = false);
+                                  bool witness_prefix = false,
+                                  bool witness_reuse = false);
 
 void write_pscan_on_fli_results(
     const std::filesystem::path& output_directory,

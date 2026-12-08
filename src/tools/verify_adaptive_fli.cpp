@@ -139,6 +139,47 @@ void verify_witness_prefix(const std::filesystem::path& dir) {
             "returning to a previous active vertex reused stale counts");
 }
 
+void verify_witness_reuse(const std::filesystem::path& dir) {
+    std::filesystem::create_directories(dir/"edge");
+    {
+        // Candidates 1 and 2 share the longest posting (witness 3).
+        // Candidate 2 has an additional posting before it in witness order.
+        std::ofstream schema(dir/"base.txt"), relation(dir/"edge/0.txt");
+        schema << "2\nA 256\nB 4\n1\n0 1 291\n";
+        relation << "0 1 291\n0 0\n1 0\n2 0\n2 1\n0 2\n1 3\n2 3\n";
+        for (unsigned v=3; v<34; ++v) relation << v << " 1\n";
+        for (unsigned v=3; v<128; ++v) relation << v << " 2\n";
+        for (unsigned v=128; v<256; ++v) relation << v << " 3\n";
+    }
+    const auto graph = HinGraph::load(dir);
+    const auto path = parse_meta_path(graph,"A-B-A");
+    const auto factor = FactorIndex::build(graph,path);
+    const auto expected = oracle_neighborhoods(graph,path);
+    ExactNeighborhoodCache prefix(factor,0,true,true,false,true,false,false,false,false,true);
+    ExactNeighborhoodCache reuse(factor,0,true,true,false,true,false,false,false,false,true,true);
+    auto activate = [&](VertexId left) { prefix.activate(left); reuse.activate(left); };
+    auto check = [&](VertexId left, VertexId right, std::uint64_t required) {
+        const bool answer = common(expected[left],expected[right]) >= required;
+        require(prefix.check(right,required)==answer, "prefix witness mismatch");
+        require(reuse.check(right,required)==answer, "reused witness bound changed a decision");
+    };
+    activate(0);
+    check(0,1,100); // Witness 3 now has at least 62 known misses.
+    const auto before = reuse.stats().witness_entries_read;
+    require(before==prefix.stats().witness_entries_read && reuse.stats().witness_reuse_rejects==0,
+            "reuse used a witness before seeing its posting");
+    check(0,2,101); // Degree 162 minus 62 is below the required 101.
+    require(reuse.stats().witness_entries_read==before && reuse.stats().witness_reuse_rejects==1,
+            "cached missing neighbors did not skip the earlier posting");
+    require(prefix.stats().witness_entries_read==before+32, "fixture did not exercise the earlier posting");
+    check(0,1,4); // Finishes witness 3, with exactly 128 missing.
+    check(0,2,34); // Degree minus 128 equals 34; the pair really is similar.
+    require(reuse.stats().witness_reuse_rejects==1, "equality must not reject");
+    activate(1);
+    check(1,2,120); // The old 128 misses would reject this similar pair.
+    require(reuse.stats().witness_reuse_rejects==1, "reused a bound from the previous active vertex");
+}
+
 void verify_reverse_witness_counts(const std::filesystem::path& dir) {
     std::filesystem::create_directories(dir/"edge");
     {
@@ -188,6 +229,7 @@ int main(int argc, char** argv) {
     try {
         if (argc != 2) throw std::invalid_argument("Usage: verify_adaptive_fli <fixture-output-directory>");
         verify_witness_prefix(std::filesystem::path(argv[1])/"witness-prefix");
+        verify_witness_reuse(std::filesystem::path(argv[1])/"witness-reuse");
         verify_reverse_witness_counts(std::filesystem::path(argv[1])/"reverse-witness");
         std::uint64_t predicates=0, cluster_cases=0, evictions=0, bitmap_checks=0, list_checks=0;
         std::uint64_t streaming_checks=0, pair_bound_hits=0, equal_factor_checks=0;
@@ -343,6 +385,11 @@ int main(int argc, char** argv) {
                         const auto prefix=run_pscan_on_fli(factor,eps,mu,budget,nullptr,nullptr,true,
                                                           BlockExecutionMode::CoreConnectivity,false,true);
                         compare(prefix,reference);
+                        const auto reuse=run_pscan_on_fli(factor,eps,mu,budget,nullptr,nullptr,true,
+                                                         BlockExecutionMode::CoreConnectivity,false,true,true);
+                        compare(reuse,reference);
+                        require(reuse.stats.exact_similarity_checks==prefix.stats.exact_similarity_checks,
+                                "witness reuse changed the number of similarity requests");
                         require(prefix.stats.exact_similarity_checks==fresh.stats.exact_similarity_checks,
                                 "witness prefix changed the number of similarity requests");
                         require(prefix.stats.adaptive_cache.witness_entries_read<=
@@ -394,7 +441,7 @@ int main(int argc, char** argv) {
                         require(fresh.stats.block_core_vertices>=old.stats.block_core_vertices,
                                 "connectivity certificate lost old cores");
                         if (fresh.stats.block_core_vertices>old.stats.block_core_vertices) ++new_core_cases;
-                        cluster_cases += 20;
+                        cluster_cases += 21;
                     }
                 }
                 std::cout << "fixture=" << fixture << " path=" << specification << " passed\n";

@@ -68,7 +68,8 @@ ExactNeighborhoodCache::ExactNeighborhoodCache(const FactorIndex& index,
                                                bool witness_bounds, bool pressure_only,
                                                bool witness_bitmaps, bool witness_exclusion,
                                                bool single_pass, bool lean_workspaces, bool resumable,
-                                               bool reverse_witness_counts, bool witness_prefix)
+                                               bool reverse_witness_counts, bool witness_prefix,
+                                               bool witness_reuse)
     : index_(index), budget_(byte_budget), rows_(index.vertex_count()),
       previous_(index.vertex_count(), missing), next_(index.vertex_count(), missing),
       scratch_((index.vertex_count() + 63) / 64, 0), active_(scratch_.size(), 0) {
@@ -91,6 +92,11 @@ ExactNeighborhoodCache::ExactNeighborhoodCache(const FactorIndex& index,
         if (!witness_bounds_ || !witness_exclusion_ || witness_bitmaps || reverse_witness_counts_)
             throw std::invalid_argument("witness prefix requires list-based exclusion");
         witness_prefix_offsets_.resize(index.center_count());
+    }
+    if (witness_reuse) {
+        if (!witness_prefix)
+            throw std::invalid_argument("witness reuse requires witness prefix counting");
+        witness_reuse_anchors_.assign(index.vertex_count(), missing);
     }
     if (witness_bitmaps) {
         witness_rows_.resize(index.center_count());
@@ -121,6 +127,16 @@ ExactNeighborhoodCache::ExactNeighborhoodCache(const FactorIndex& index,
         if (witnesses.empty()) {
             ++stats_.distinct_factor_rows; // Each isolated vertex has its own {v}.
             continue;
+        }
+        if (witness_reuse) {
+            std::size_t largest = 0;
+            for (const auto w : witnesses) {
+                const auto size = index.posting(w).size();
+                if (size > largest) {
+                    largest = size;
+                    witness_reuse_anchors_[v] = w;
+                }
+            }
         }
         std::uint64_t hash = 14695981039346656037ULL;
         for (const auto w : witnesses) { hash ^= w; hash *= 1099511628211ULL; }
@@ -618,6 +634,24 @@ bool ExactNeighborhoodCache::check(VertexId right, std::uint64_t required) {
         std::uint64_t lower = 0, upper = 0;
         const auto right_degree = index_.degree(right_vertex);
         const auto missing_limit = right_degree >= required ? right_degree - required + 1 : 0;
+        if (!witness_reuse_anchors_.empty()) {
+            ++stats_.witness_reuse_checks;
+            const auto anchor = witness_reuse_anchors_[right_vertex];
+            if (anchor != missing && witness_epochs_[anchor] == witness_epoch_) {
+                const auto hits = witness_counts_[anchor];
+                const auto known_missing = witness_prefix_offsets_[anchor] - hits;
+                // This posting is contained in the candidate neighborhood.
+                // Even an incomplete scan certifies the distinct misses seen.
+                if (known_missing >= missing_limit) {
+                    ++stats_.witness_reuse_rejects;
+                    ++stats_.witness_exclusion_rejects;
+                    ++stats_.witness_bound_rejects;
+                    remember(hits, std::min(index_.degree(active_vertex_),
+                                            right_degree - known_missing));
+                    return false;
+                }
+            }
+        }
         for (const auto w : index_.witnesses(right_vertex)) {
             if (!witness_prefix_offsets_.empty()) {
                 count_witness_prefix(w, missing_limit);
@@ -797,6 +831,7 @@ std::uint64_t ExactNeighborhoodCache::workspace_bytes() const {
            (previous_.capacity() + next_.capacity() + touched_.capacity() + canonical_.capacity() + active_touched_.capacity()) * sizeof(VertexId) +
            (scratch_.capacity() + active_.capacity() + witness_counts_.capacity()) * sizeof(std::uint64_t) +
            (witness_epochs_.capacity() + witness_prefix_offsets_.capacity()) * sizeof(std::uint32_t) +
+           witness_reuse_anchors_.capacity() * sizeof(VertexId) +
            witness_rows_.capacity() * sizeof(std::unique_ptr<Row>) +
            (witness_prepared_.capacity() + 7) / 8;
 }
