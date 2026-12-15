@@ -27,7 +27,7 @@ TIMERS = ('prune_ms', 'core_ms', 'noncore_ms', 'role_ms', 'block_discovery_ms',
           'degree_compute_ms', 'posting_order_ms')
 
 
-def load_source(run):
+def load_source(run, *, base_only=False):
     def read(p): return json.loads(p.read_text(encoding='utf-8'))
     status, env = read(run/'status.json'), read(run/'environment.json')
     if (status.get('all_passed') is not True or status.get('query_runs') != 3
@@ -40,7 +40,10 @@ def load_source(run):
         case = run/name
         index = case/'index'
         expected = read(case/'index-hashes.json')
-        if set(expected) != {'base.bri','groups.mgi'}: raise ValueError('Missing index hashes')
+        if base_only:
+            expected = {'base.bri': expected['base.bri']}
+        elif set(expected) != {'base.bri','groups.mgi'}:
+            raise ValueError('Missing index hashes')
         for filename,sha in expected.items():
             if digest(index/filename) != sha: raise ValueError('Index hash mismatch: '+str(index/filename))
         reference = read(case/path/'majority-hashes.json')
@@ -53,19 +56,19 @@ def load_source(run):
     return sources
 
 
-def find_source(root):
+def find_source(root, *, base_only=False):
     explicit = os.environ.get('SOURCE_RUN')
     if explicit:
         run = Path(explicit).resolve()
-        return run, load_source(run)
+        return run, load_source(run, base_only=base_only)
     rejected = []
     for run in sorted(root.glob('*-majority-*'), reverse=True):
         if not run.is_dir() or '-majority-diagnosis-' in run.name: continue
-        try: return run, load_source(run)
+        try: return run, load_source(run, base_only=base_only)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             rejected.append(f'{run.name}: {exc}')
-    raise RuntimeError('No verified majority_v1 run with retained index/base.bri and '
-                       'index/groups.mgi. The small tar.gz has no indices. '
+    required = 'index/base.bri' if base_only else 'index/base.bri and index/groups.mgi'
+    raise RuntimeError(f'No verified majority_v1 run with retained {required}. The small tar.gz has no indices. '
                        'Set SOURCE_RUN to the original server run directory. '+ '; '.join(rejected))
 
 

@@ -1,4 +1,5 @@
 #include "scan/PscanOnFli.h"
+#include "scan/ScanCommon.h"
 #include "scan/QueryProfile.h"
 
 #include <algorithm>
@@ -440,46 +441,7 @@ private:
     std::uint64_t size_ = 0;
 };
 
-class DisjointSet {
-public:
-    explicit DisjointSet(std::size_t size) : parent_(size), rank_(size, 0) {
-        std::iota(parent_.begin(), parent_.end(), 0);
-    }
-
-    VertexId find(VertexId vertex) {
-        HIN_PROFILE_SCOPE(Find);
-        return find_impl(vertex);
-    }
-
-private:
-    VertexId find_impl(VertexId vertex) {
-        if (parent_[vertex] != vertex) {
-            parent_[vertex] = find_impl(parent_[vertex]);
-        }
-        return parent_[vertex];
-    }
-
-public:
-    void unite(VertexId left, VertexId right) {
-        HIN_PROFILE_SCOPE(Unite);
-        left = find_impl(left);
-        right = find_impl(right);
-        if (left == right) {
-            return;
-        }
-        if (rank_[left] < rank_[right]) {
-            std::swap(left, right);
-        }
-        parent_[right] = left;
-        if (rank_[left] == rank_[right]) {
-            ++rank_[left];
-        }
-    }
-
-private:
-    std::vector<VertexId> parent_;
-    std::vector<std::uint8_t> rank_;
-};
+using detail::DisjointSet;
 
 class PscanExecution {
 public:
@@ -652,18 +614,12 @@ private:
                                       block_mode_ == BlockExecutionMode::CoreSinglePassLean ||
                                       block_mode_ == BlockExecutionMode::CoreAnchor ||
                                       block_mode_ == BlockExecutionMode::CoreResumable;
-            if (connectivity && posting.size() <= mu_) continue;
-            std::uint64_t partner=0;
-            if (connectivity) {
-                const auto a=index_.degree(posting[static_cast<std::size_t>(mu_-1)]);
-                const auto b=index_.degree(posting[static_cast<std::size_t>(mu_)]);
-                partner=threshold_.certifies_common(posting.size(),a,b) ? a : b;
-            }
-            const auto end = std::partition_point(posting.begin(), posting.end(), [&](VertexId v) {
-                if (connectivity)
-                    return threshold_.certifies_common(posting.size(),index_.degree(v),partner);
-                return threshold_.required_common_neighbors(index_.degree(v), index_.degree(v)) <= posting.size();
-            });
+            const auto end = connectivity
+                ? detail::connected_prefix_end(index_, threshold_, posting, mu_)
+                : std::partition_point(posting.begin(), posting.end(), [&](VertexId v) {
+                    return threshold_.required_common_neighbors(index_.degree(v), index_.degree(v))
+                           <= posting.size();
+                });
             const auto count = static_cast<std::size_t>(std::distance(posting.begin(), end));
             // Connectivity prefixes may be smaller than mu+1: the supporting
             // similar neighbors need not themselves be core or in the prefix.
@@ -1031,81 +987,7 @@ private:
             }
         }
 
-        const auto role_begin = std::chrono::steady_clock::now();
-        result.roles.resize(vertex_count, PscanVertexRole::Outlier);
-        bool has_unassigned = false;
-        for (std::size_t vertex = 0; vertex < vertex_count; ++vertex) {
-            if (result.is_core[vertex]) {
-                result.roles[vertex] = PscanVertexRole::Core;
-                continue;
-            }
-            auto& memberships = result.noncore_clusters[vertex];
-            std::sort(memberships.begin(), memberships.end());
-            memberships.erase(std::unique(memberships.begin(), memberships.end()),
-                              memberships.end());
-            if (memberships.empty()) {
-                has_unassigned = true;
-            } else {
-                result.roles[vertex] = PscanVertexRole::Border;
-                ++stats_.border_vertices;
-            }
-        }
-        if (has_unassigned) {
-            // A hub has NO cluster membership, but its meta-path neighbors
-            // belong to at least two clusters. Include clustered noncore
-            // neighbors too. Two distinct IDs suffice for this exact predicate;
-            // this is not an approximation, cache budget, or user parameter.
-            struct ClusterSummary {
-                VertexId first = std::numeric_limits<VertexId>::max();
-                VertexId second = std::numeric_limits<VertexId>::max();
-                bool ready = false;
-                void add(VertexId id) {
-                    if (id == std::numeric_limits<VertexId>::max()) return;
-                    if (first == std::numeric_limits<VertexId>::max()) first = id;
-                    else if (id != first) second = id;
-                }
-                bool multiple() const {
-                    return second != std::numeric_limits<VertexId>::max();
-                }
-            };
-            std::vector<ClusterSummary> summaries(index_.center_count());
-            stats_.role_workspace_bytes = summaries.capacity() * sizeof(ClusterSummary);
-            for (VertexId vertex = 0; vertex < vertex_count; ++vertex) {
-                if (result.is_core[vertex] || !result.noncore_clusters[vertex].empty()) continue;
-                ClusterSummary neighbors;
-                for (auto witness : index_.witnesses(vertex)) {
-                    ++stats_.role_witness_entries;
-                    auto& summary = summaries[witness];
-                    if (!summary.ready) {
-                        summary.ready = true;
-                        ++stats_.role_postings_built;
-                        for (auto adjacent : index_.posting(witness)) {
-                            ++stats_.role_posting_entries;
-                            if (result.is_core[adjacent]) {
-                                summary.add(result.core_cluster[adjacent]);
-                            } else {
-                                for (auto id : result.noncore_clusters[adjacent]) {
-                                    summary.add(id);
-                                    if (summary.multiple()) break;
-                                }
-                            }
-                            if (summary.multiple()) break;
-                        }
-                    }
-                    neighbors.add(summary.first);
-                    neighbors.add(summary.second);
-                    if (neighbors.multiple()) break;
-                }
-                if (neighbors.multiple()) {
-                    result.roles[vertex] = PscanVertexRole::Hub;
-                    ++stats_.hub_vertices;
-                } else {
-                    ++stats_.outlier_vertices;
-                }
-            }
-        }
-        stats_.role_ms = std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - role_begin).count();
+        detail::assign_roles(index_, result, stats_);
         return result;
     }
 
@@ -1135,6 +1017,85 @@ private:
 };
 
 }  // namespace
+
+void detail::assign_roles(const FactorIndex& index, PscanOnFliResult& result, PscanOnFliStats& stats) {
+    const auto vertex_count = index.vertex_count();
+    const auto role_begin = std::chrono::steady_clock::now();
+    result.roles.resize(vertex_count, PscanVertexRole::Outlier);
+    bool has_unassigned = false;
+    for (std::size_t vertex = 0; vertex < vertex_count; ++vertex) {
+        if (result.is_core[vertex]) {
+            result.roles[vertex] = PscanVertexRole::Core;
+            continue;
+        }
+        auto& memberships = result.noncore_clusters[vertex];
+        std::sort(memberships.begin(), memberships.end());
+        memberships.erase(std::unique(memberships.begin(), memberships.end()),
+                          memberships.end());
+        if (memberships.empty()) {
+            has_unassigned = true;
+        } else {
+            result.roles[vertex] = PscanVertexRole::Border;
+            ++stats.border_vertices;
+        }
+    }
+    if (has_unassigned) {
+        // A hub has NO cluster membership, but its meta-path neighbors
+        // belong to at least two clusters. Include clustered noncore
+        // neighbors too. Two distinct IDs suffice for this exact predicate;
+        // this is not an approximation, cache budget, or user parameter.
+        struct ClusterSummary {
+            VertexId first = std::numeric_limits<VertexId>::max();
+            VertexId second = std::numeric_limits<VertexId>::max();
+            bool ready = false;
+            void add(VertexId id) {
+                if (id == std::numeric_limits<VertexId>::max()) return;
+                if (first == std::numeric_limits<VertexId>::max()) first = id;
+                else if (id != first) second = id;
+            }
+            bool multiple() const {
+                return second != std::numeric_limits<VertexId>::max();
+            }
+        };
+        std::vector<ClusterSummary> summaries(index.center_count());
+        stats.role_workspace_bytes = summaries.capacity() * sizeof(ClusterSummary);
+        for (VertexId vertex = 0; vertex < vertex_count; ++vertex) {
+            if (result.is_core[vertex] || !result.noncore_clusters[vertex].empty()) continue;
+            ClusterSummary neighbors;
+            for (auto witness : index.witnesses(vertex)) {
+                ++stats.role_witness_entries;
+                auto& summary = summaries[witness];
+                if (!summary.ready) {
+                    summary.ready = true;
+                    ++stats.role_postings_built;
+                    for (auto adjacent : index.posting(witness)) {
+                        ++stats.role_posting_entries;
+                        if (result.is_core[adjacent]) {
+                            summary.add(result.core_cluster[adjacent]);
+                        } else {
+                            for (auto id : result.noncore_clusters[adjacent]) {
+                                summary.add(id);
+                                if (summary.multiple()) break;
+                            }
+                        }
+                        if (summary.multiple()) break;
+                    }
+                }
+                neighbors.add(summary.first);
+                neighbors.add(summary.second);
+                if (neighbors.multiple()) break;
+            }
+            if (neighbors.multiple()) {
+                result.roles[vertex] = PscanVertexRole::Hub;
+                ++stats.hub_vertices;
+            } else {
+                ++stats.outlier_vertices;
+            }
+        }
+    }
+    stats.role_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - role_begin).count();
+}
 
 const char* pscan_role_name(PscanVertexRole role) noexcept {
     switch (role) {

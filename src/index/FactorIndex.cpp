@@ -189,8 +189,14 @@ SimilarityThreshold SimilarityThreshold::parse(const std::string& value) {
             throw std::invalid_argument("epsilon must be a decimal number in (0, 1]");
         }
         saw_digit = true;
-        numerator = numerator * 10 + static_cast<std::uint64_t>(character - '0');
+        const auto digit = static_cast<std::uint64_t>(character - '0');
+        constexpr auto limit = std::numeric_limits<std::uint64_t>::max();
+        if (numerator > (limit - digit) / 10)
+            throw std::invalid_argument("epsilon numerator exceeds uint64");
+        numerator = numerator * 10 + digit;
         if (dot != std::string::npos && i > dot) {
+            if (denominator > limit / 10)
+                throw std::invalid_argument("epsilon denominator exceeds uint64");
             denominator *= 10;
         }
     }

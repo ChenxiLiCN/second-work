@@ -1,6 +1,7 @@
 #include "hin/HinGraph.h"
 #include "index/FactorIndex.h"
 #include "scan/PscanOnFli.h"
+#include "scan/OrderedScan.h"
 #include "scan/RegionCompletion.h"
 #include <algorithm>
 #include <fstream>
@@ -92,6 +93,75 @@ void compare(const PscanOnFliResult& a, const PscanOnFliResult& b) {
     require(a.core_cluster == b.core_cluster, "component mismatch");
     require(a.noncore_clusters == b.noncore_clusters, "membership mismatch");
     require(a.roles == b.roles, "role mismatch");
+}
+
+OrderedStats verify_ordered(const FactorIndex& factor, const SimilarityThreshold& eps,
+                            std::uint64_t mu, std::uint64_t budget,
+                            const std::vector<std::vector<VertexId>>& rows,
+                            const PscanOnFliResult& expected) {
+    // Dense pair history exists only in the small-graph verifier.
+    const auto n = rows.size();
+    std::vector<unsigned char> history(n*n);
+    std::uint64_t calls = 0, repeated = 0;
+    auto trace = [&](VertexId i, VertexId j, OrderedPhase phase, bool similar) {
+        require(i != j && std::binary_search(rows[i].begin(), rows[i].end(), j),
+                "V2 predicate on non-neighbor");
+        const auto c = common(rows[i], rows[j]);
+        require(similar == (c*c*eps.denominator*eps.denominator >=
+                eps.numerator*eps.numerator*rows[i].size()*rows[j].size()),
+                "V2 predicate differs from exact closed intersection");
+        auto& mask = history[std::min(i,j)*n+std::max(i,j)];
+        if (mask != 0) {
+            require(mu > 5 && mask == 1 && phase != OrderedPhase::Qualification,
+                    "V2 unexpected repeated pair");
+            ++repeated;
+        }
+        mask |= phase == OrderedPhase::Qualification ? 1 : 2;
+        ++calls;
+    };
+    OrderedStats stats;
+    const auto result = run_ordered_scan(factor, eps, mu, budget, stats, trace);
+    compare(result, expected);
+    require(stats.qualify_checks + stats.connect_checks + stats.border_checks == calls,
+            "V2 decision accounting");
+    require(stats.qualify_candidates == stats.qualify_checks + stats.incoming &&
+            stats.connect_candidates + stats.border_candidates ==
+                stats.connect_checks + stats.border_checks + stats.covered + stats.same_component,
+            "V2 candidate accounting");
+    require(stats.rechecks == repeated && repeated <= stats.spill_owned_pairs,
+            "V2 replay accounting");
+    require(stats.peak_saved <= n*std::min<std::uint64_t>(4,mu-1) &&
+            result.stats.sparse_certificate_table_bytes == 0, "V2 record storage");
+    require(mu > 5 || (!stats.spilled_rows && !repeated), "V2 overflow under four slots");
+    return stats;
+}
+
+void verify_ordered_overflow(const std::filesystem::path& root) {
+    for (bool border : {false,true}) {
+        const auto dir = root / (border ? "border" : "core");
+        std::filesystem::create_directories(dir/"edge");
+        std::vector<std::pair<unsigned,unsigned>> edges;
+        for (unsigned u=0; u<7; ++u)
+            for (unsigned v=u+1; v<7; ++v) edges.emplace_back(u+border,v+border);
+        if (border) for (auto v : {1,2,3,4,5,8}) edges.emplace_back(0,v);
+        {
+            std::ofstream schema(dir/"base.txt"), relation(dir/"edge/0.txt");
+            schema << "2\nA " << (border ? 9 : 7) << "\nB " << edges.size()
+                   << "\n1\n0 1 " << 2*edges.size() << '\n';
+            relation << "0 1 " << 2*edges.size() << '\n';
+            for (std::size_t w=0; w<edges.size(); ++w)
+                relation << edges[w].first << ' ' << w << '\n' << edges[w].second << ' ' << w << '\n';
+        }
+        const auto graph = HinGraph::load(dir);
+        const auto path = parse_meta_path(graph,"A-B-A");
+        const auto rows = oracle_neighborhoods(graph,path);
+        const auto eps = SimilarityThreshold::parse(border ? "0.7" : "1");
+        const auto stats = verify_ordered(FactorIndex::build(graph,path),eps,7,0,rows,
+                                          oracle_clustering(rows,eps,7));
+        require(stats.spilled_rows && stats.rechecks, "V2 spill fixture never replayed");
+        require(border ? stats.border_rechecks > 0 : stats.connect_rechecks > 0,
+                "V2 spill replay in wrong phase");
+    }
 }
 
 void verify_witness_prefix(const std::filesystem::path& dir) {
@@ -228,6 +298,8 @@ void verify_reverse_witness_counts(const std::filesystem::path& dir) {
 int main(int argc, char** argv) {
     try {
         if (argc != 2) throw std::invalid_argument("Usage: verify_adaptive_fli <fixture-output-directory>");
+        verify_ordered_overflow(std::filesystem::path(argv[1])/"ordered");
+        std::uint64_t ordered_cases=0;
         verify_witness_prefix(std::filesystem::path(argv[1])/"witness-prefix");
         verify_witness_reuse(std::filesystem::path(argv[1])/"witness-reuse");
         verify_reverse_witness_counts(std::filesystem::path(argv[1])/"reverse-witness");
@@ -369,6 +441,14 @@ int main(int argc, char** argv) {
                     for (const auto* text : {"0.2","0.5","0.7","0.9","1.0"}) for (const std::uint64_t mu : {1ULL,2ULL,5ULL,300ULL}) {
                         const auto eps = SimilarityThreshold::parse(text);
                         const auto reference = oracle_clustering(expected,eps,mu+1); // Engine mu excludes self.
+                        verify_ordered(prepared_factor,eps,mu+1,budget,expected,reference);
+                        ++ordered_cases;
+                        if (mu == 5) {
+                            // Server mu=5 includes self. Exercise the legacy BRI path too.
+                            verify_ordered(factor,eps,5,budget,expected,oracle_clustering(expected,eps,5));
+                            ++ordered_cases;
+                            ++cluster_cases;
+                        }
                         compare(run_pscan_on_fli(factor,eps,mu,budget),reference);
                         // Unchanged pSCAN processing with old neighborhood engine.
                         compare(run_pscan_on_fli(factor,eps,mu,budget,nullptr,nullptr,false),reference);
@@ -441,13 +521,14 @@ int main(int argc, char** argv) {
                         require(fresh.stats.block_core_vertices>=old.stats.block_core_vertices,
                                 "connectivity certificate lost old cores");
                         if (fresh.stats.block_core_vertices>old.stats.block_core_vertices) ++new_core_cases;
-                        cluster_cases += 21;
+                        cluster_cases += 22;
                     }
                 }
                 std::cout << "fixture=" << fixture << " path=" << specification << " passed\n";
             }
         }
         require(new_core_cases>0, "stronger certificate never exercised");
+        std::cout << "ordered_v2_cases=" << ordered_cases << "\nordered_v2_spill_cases=2\n";
         require(lean_sparse_clears>0 && lean_full_writes>0, "lean activation branch coverage");
         std::cout << "lean_cases=" << lean_cases << "\nlean_sparse_clears=" << lean_sparse_clears
                   << "\nlean_full_writes=" << lean_full_writes << '\n';

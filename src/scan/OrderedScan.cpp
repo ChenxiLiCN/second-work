@@ -1,0 +1,449 @@
+#include "scan/OrderedScan.h"
+#include "scan/ScanCommon.h"
+
+#include <chrono>
+#include <limits>
+#include <stdexcept>
+
+namespace hinscan {
+namespace {
+using Clock = std::chrono::steady_clock;
+using Id = VertexId;
+using Count = std::uint64_t;
+constexpr Id none = std::numeric_limits<Id>::max();
+
+double elapsed(Clock::time_point start) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+}
+
+// The graph has at most 2^32-1 vertices. Ordinary decimal thresholds fit
+// the fast product below. Use the existing wide comparison otherwise.
+bool enough(const SimilarityThreshold& eps, Count common, Count a, Count b) {
+#if defined(__SIZEOF_INT128__)
+    if (eps.denominator <= none) {
+        __extension__ using Wide = unsigned __int128;
+        const Wide x = common * eps.denominator;
+        return x*x >= Wide(a*b) * (eps.numerator*eps.numerator);
+    }
+#endif
+    return eps.certifies_common(common, a, b);
+}
+
+enum class State : std::uint8_t { Pending, Core, Noncore };
+
+struct Row {
+    // First rank beyond the scanned prefix. Zero denotes an empty prefix.
+    Id cut = 0;
+    std::uint8_t saved = 0;
+    State state = State::Pending;
+    bool exhausted = false;
+    bool spilled = false;
+};
+
+struct Window {
+    Id begin, end;
+};
+
+struct Cursor {
+    const Id* next;
+    const Id* end;
+    Id rank;
+    bool operator<(const Cursor& other) const { return rank > other.rank; }
+};
+
+class OrderedScan {
+public:
+    OrderedScan(const FactorIndex& index, const SimilarityThreshold& eps, Count mu,
+                Count cache_bytes, OrderedStats& stats, const OrderedObserver& observer)
+        : index_(index), eps_(eps), mu_(mu), n_(index.vertex_count()), stats_(stats),
+          observer_(observer), order_(n_), rank_(n_), windows_(n_), rows_(n_),
+          cache_(index, cache_bytes, true, true, false, true, false, false, false, false, true) {}
+
+    PscanOnFliResult run() {
+        const auto start = Clock::now();
+        prepare_order();
+        stats_.order_ms = elapsed(start);
+        const auto seed_start = Clock::now();
+        seed();
+        auto& metrics = result_.stats;
+        metrics.block_discovery_ms = elapsed(seed_start);
+
+        const auto qualify_start = Clock::now();
+        qualify();
+        stats_.qualification_ms = elapsed(qualify_start);
+        metrics.prune_ms = elapsed(start);
+        result_.is_core.resize(n_);
+        result_.core_cluster.assign(n_, none);
+        result_.noncore_clusters.resize(n_);
+        for (Id u : order_) {
+            result_.is_core[u] = rows_[u].state == State::Core;
+            metrics.core_vertices += result_.is_core[u];
+        }
+        if (metrics.core_vertices) {
+            const auto connect_start = Clock::now();
+            connect();
+            stats_.connection_ms = elapsed(connect_start);
+            const auto membership_start = Clock::now();
+            memberships();
+            stats_.membership_ms = elapsed(membership_start);
+        }
+        detail::assign_roles(index_, result_, metrics);
+        metrics.core_ms = stats_.connection_ms;
+        metrics.noncore_ms = stats_.membership_ms + metrics.role_ms;
+        metrics.query_milliseconds = static_cast<Count>(elapsed(start));
+        metrics.adaptive_cache = cache_.stats();
+        metrics.adaptive_workspace_bytes = cache_.workspace_bytes();
+        return std::move(result_);
+    }
+
+private:
+    void prepare_order() {
+        std::iota(order_.begin(), order_.end(), Id{0});
+        std::sort(order_.begin(), order_.end(), [&](Id i, Id j) {
+            const auto a = index_.degree(i), b = index_.degree(j);
+            return a != b ? a < b : i < j;
+        });
+        // In degree order both ends of the compatible interval are monotone.
+        Id lo = 0, hi = 0;
+        for (Id r = 0; r < n_; ++r) {
+            const auto u = order_[r];
+            rank_[u] = r;
+            const auto d = index_.degree(u);
+            while (lo < r) {
+                const auto a = index_.degree(order_[lo]);
+                if (enough(eps_, a, a, d)) break;
+                ++lo;
+            }
+            while (hi < n_ && enough(eps_, d, d, index_.degree(order_[hi]))) ++hi;
+            windows_[u] = {lo,hi};
+        }
+        stats_.capacity = std::min<Count>(4, mu_-1);
+        positives_.resize(n_*stats_.capacity);
+        stats_.positive_bytes = positives_.capacity()*sizeof(Id);
+        stats_.boundary_bytes = rows_.capacity()*sizeof(Row);
+        stats_.order_bytes = (order_.capacity()+rank_.capacity())*sizeof(Id) +
+                             windows_.capacity()*sizeof(Window);
+    }
+
+    void seed() {
+        auto& metrics = result_.stats;
+        for (Id w = 0; w < index_.center_count(); ++w) {
+            const auto& posting = index_.degree_ordered_posting(w);
+            const auto end = detail::connected_prefix_end(index_, eps_, posting, mu_-1);
+            if (end == posting.begin()) continue;
+            ++metrics.certified_blocks;
+            metrics.block_incidences += end - posting.begin();
+            for (auto it = posting.begin(); it != end; ++it) {
+                if (rows_[*it].state != State::Core) {
+                    rows_[*it].state = State::Core;
+                    ++metrics.block_core_vertices;
+                }
+            }
+        }
+        for (Id u : order_) {
+            if (index_.degree(u) < mu_) rows_[u].state = State::Noncore;
+        }
+    }
+
+    bool decide(Id u, Id v, OrderedPhase phase) {
+        if (phase == OrderedPhase::Qualification) ++stats_.qualify_checks;
+        else if (phase == OrderedPhase::Connection) ++stats_.connect_checks;
+        else ++stats_.border_checks;
+        const auto a = index_.degree(u), b = index_.degree(v);
+        auto required = eps_.required_common_neighbors(a,b);
+        // Correct rounding at integer boundaries with the exact predicate.
+        while (!enough(eps_, required, a, b)) ++required;
+        while (required > 0 && enough(eps_, required-1, a, b)) --required;
+        bool similar = true;
+        if (required > 2) {
+            if (active_ != u) {
+                cache_.activate(u);
+                active_ = u;
+            }
+            ++result_.stats.exact_similarity_checks;
+            similar = cache_.check(v, required);
+        }
+        if (observer_) observer_(u,v,phase,similar);
+        return similar;
+    }
+
+    void save_positive(Id u, Id v) {
+        auto& row = rows_[u];
+        if (row.spilled) return;
+        if (row.saved == stats_.capacity) {
+            row.spilled = true;
+            ++stats_.spilled_rows;
+            stats_.saved -= row.saved;
+            row.saved = 0;
+            return;
+        }
+        positives_[u*stats_.capacity + row.saved++] = v;
+        ++stats_.saved;
+        stats_.peak_saved = std::max(stats_.peak_saved, stats_.saved);
+    }
+
+    template<class Visit>
+    void for_saved(Visit visit) const {
+        for (Id u : order_) {
+            for (unsigned i = 0; i < rows_[u].saved; ++i)
+                visit(u, positives_[u*stats_.capacity+i]);
+        }
+    }
+
+    // The FLI lists original IDs in the same (closed degree, ID) order as rank_.
+    void start_row(Id u, std::vector<Cursor>& heap) const {
+        heap.clear();
+        const auto range = windows_[u];
+        const auto by_rank = [&](Id vertex, Id r) { return rank_[vertex] < r; };
+        for (auto w : index_.witnesses(u)) {
+            const auto& list = index_.degree_ordered_posting(w);
+            const auto first = std::lower_bound(list.begin(), list.end(), range.begin, by_rank);
+            const auto last = std::lower_bound(first, list.end(), range.end, by_rank);
+            if (first != last)
+                heap.push_back({&*first, list.data()+(last-list.begin()), rank_[*first]});
+        }
+        std::make_heap(heap.begin(), heap.end());
+    }
+
+    Id pop_candidate(std::vector<Cursor>& heap) {
+        const auto r = heap.front().rank;
+        do {
+            std::pop_heap(heap.begin(), heap.end());
+            auto& entry = heap.back();
+            ++result_.stats.degree_bucket_posting_entries_read;
+            if (++entry.next == entry.end) {
+                heap.pop_back();
+            } else {
+                entry.rank = rank_[*entry.next];
+                std::push_heap(heap.begin(), heap.end());
+            }
+        } while (!heap.empty() && heap.front().rank == r);
+        return order_[r];
+    }
+
+    void qualify() {
+        std::vector<Id> lower(n_,1), upper(n_);
+        for (Id u : order_) upper[u] = static_cast<Id>(index_.degree(u));
+        auto update = [&](Id u, bool similar) {
+            if (rows_[u].state != State::Pending) return;
+            if (similar) ++lower[u];
+            else --upper[u];
+            if (lower[u] >= mu_) rows_[u].state = State::Core;
+            else if (upper[u] < mu_) rows_[u].state = State::Noncore;
+        };
+        std::vector<Cursor> heap;
+        for (Id u : order_) {
+            auto& row = rows_[u];
+            if (row.state != State::Pending) continue;
+            start_row(u,heap);
+            Count owned = 0;
+            while (!heap.empty() && row.state == State::Pending) {
+                const Id v = pop_candidate(heap);
+                if (u == v) continue;
+                ++stats_.qualify_candidates;
+                row.cut = rank_[v]+1;
+                if (rank_[u] < rows_[v].cut) {
+                    // Earlier owner already updated u, even if its buffer spilled.
+                    ++stats_.incoming;
+                    continue;
+                }
+                ++owned;
+                const bool similar = decide(u,v,OrderedPhase::Qualification);
+                if (similar) save_positive(u,v);
+                update(u,similar);
+                update(v,similar);
+            }
+            if (row.spilled) stats_.spill_owned_pairs += owned;
+            if (heap.empty()) {
+                row.exhausted = true;
+                if (row.state == State::Pending) row.state = State::Noncore;
+            }
+        }
+    }
+
+    // When both cuts cover the pair, only the earlier source owned its
+    // decision. A spilled owner cannot transfer storage to the later row.
+    bool covered(Id u, Id v, OrderedPhase phase) {
+        if (rank_[u] > rank_[v]) std::swap(u,v);
+        const Row* owner = nullptr;
+        if (rank_[v] < rows_[u].cut) owner = &rows_[u];
+        else if (rank_[u] < rows_[v].cut) owner = &rows_[v];
+        if (!owner) return false;
+        if (!owner->spilled) {
+            ++stats_.covered;
+            return true;
+        }
+        ++stats_.rechecks;
+        if (phase == OrderedPhase::Connection) ++stats_.connect_rechecks;
+        else ++stats_.border_rechecks;
+        return false;
+    }
+
+    void build_core_view(detail::DisjointSet& sets) {
+        // Flat, stable filter of the postings. Only candidates are restricted:
+        // all degrees, posting masses and similarity checks use the full FLI.
+        const auto m = index_.center_count();
+        offsets_.resize(m+1);
+        star_end_.resize(m);
+        Count incidences = 0;
+        for (Id u : order_) {
+            if (result_.is_core[u]) incidences += index_.witnesses(u).size();
+        }
+        core_ranks_.reserve(incidences);
+        for (Id w = 0; w < m; ++w) {
+            const auto& list = index_.degree_ordered_posting(w);
+            const auto begin = core_ranks_.size();
+            for (Id v : list) {
+                if (result_.is_core[v]) core_ranks_.push_back(rank_[v]);
+            }
+            offsets_[w+1] = core_ranks_.size();
+            if (core_ranks_.size() == begin) continue;
+            const Id first = order_[core_ranks_[begin]];
+            auto end = begin+1;
+            for (; end < core_ranks_.size(); ++end) {
+                const Id v = order_[core_ranks_[end]];
+                if (!enough(eps_,list.size(),index_.degree(first),index_.degree(v))) break;
+                sets.unite(first,v);
+            }
+            star_end_[w] = end;
+        }
+        stats_.core_view_bytes = core_ranks_.capacity()*sizeof(Id) +
+            (offsets_.capacity()+star_end_.capacity())*sizeof(std::size_t);
+    }
+
+    template<class Visit>
+    void scan_cores(Id u, OrderedPhase phase, std::vector<Id>& seen, Visit visit) {
+        const bool connecting = phase == OrderedPhase::Connection;
+        const auto window = windows_[u];
+        // Orient core pairs before measuring the savings from the star and cut.
+        const Id first_rank = connecting ? rank_[u]+1 : window.begin;
+        if (first_rank >= window.end) return;
+        const bool can_cut = connecting ? !rows_[u].spilled : stats_.spilled_rows == 0;
+        const Id cut = can_cut ? std::min(rows_[u].cut, window.end) : 0;
+
+        for (Id w : index_.witnesses(u)) {
+            const auto first = core_ranks_.begin()+offsets_[w];
+            const auto last = core_ranks_.begin()+offsets_[w+1];
+            if (first == last) continue;
+            auto begin = std::lower_bound(first,last,first_rank);
+            // For oriented core pairs, if the larger endpoint is in this
+            // certified star then both endpoints are already connected.
+            if (connecting) {
+                const auto star = core_ranks_.begin()+star_end_[w];
+                if (begin < star) {
+                    // The star's pairs satisfy the degree ratio by construction.
+                    result_.stats.block_prefix_entries_skipped += star-begin;
+                    begin = star;
+                }
+            }
+            if (cut > first_rank) {
+                const auto after = std::lower_bound(begin,last,cut);
+                stats_.cut_skipped += after-begin;
+                begin = after;
+            }
+            for (auto it = begin; it != last && *it < window.end; ++it) {
+                ++result_.stats.degree_bucket_posting_entries_read;
+                const Id v = order_[*it];
+                if (seen[v] == u) continue;
+                seen[v] = u;
+                if (connecting) ++stats_.connect_candidates;
+                else ++stats_.border_candidates;
+                visit(v);
+            }
+        }
+    }
+
+    void connect() {
+        detail::DisjointSet sets(n_);
+        for_saved([&](Id u, Id v) {
+            if (result_.is_core[u] && result_.is_core[v]) sets.unite(u,v);
+        });
+        build_core_view(sets);
+        std::vector<Id> seen(n_,none);
+        for (Id u : order_) {
+            if (!result_.is_core[u]) continue;
+            scan_cores(u,OrderedPhase::Connection,seen,[&](Id v) {
+                if (sets.find(u) == sets.find(v)) {
+                    ++stats_.same_component;
+                    return;
+                }
+                if (!covered(u,v,OrderedPhase::Connection) && decide(u,v,OrderedPhase::Connection))
+                    sets.unite(u,v);
+            });
+        }
+        // Iterating original IDs in ascending order fixes the output label.
+        std::vector<Id> minimum(n_,none);
+        for (Id u = 0; u < n_; ++u) {
+            if (!result_.is_core[u]) continue;
+            auto& label = minimum[sets.find(u)];
+            if (label == none) {
+                label = u;
+                ++result_.stats.clusters;
+            }
+            result_.core_cluster[u] = label;
+        }
+    }
+
+    void memberships() {
+        auto add = [&](Id u, Id v) { result_.noncore_clusters[u].push_back(result_.core_cluster[v]); };
+        for_saved([&](Id u, Id v) {
+            if (result_.is_core[u] != result_.is_core[v]) {
+                if (result_.is_core[u]) add(v,u);
+                else add(u,v);
+            }
+        });
+        std::vector<Id> seen(n_,none);
+        std::vector<Id> assigned(n_,none);
+        for (Id u : order_) {
+            if (result_.is_core[u] || (!stats_.spilled_rows && rows_[u].exhausted)) continue;
+            for (Id label : result_.noncore_clusters[u]) assigned[label] = u;
+            scan_cores(u,OrderedPhase::Border,seen,[&](Id v) {
+                // Deduplicate output storage only. V2 still evaluates all uncovered pairs.
+                if (covered(u,v,OrderedPhase::Border) || !decide(u,v,OrderedPhase::Border)) return;
+                const Id label = result_.core_cluster[v];
+                if (assigned[label] == u) return;
+                assigned[label] = u;
+                add(u,v);
+            });
+        }
+    }
+
+    const FactorIndex& index_;
+    const SimilarityThreshold& eps_;
+    Count mu_;
+    std::size_t n_;
+    OrderedStats& stats_;
+    const OrderedObserver& observer_;
+    std::vector<Id> order_, rank_, positives_, core_ranks_;
+    std::vector<Window> windows_;
+    std::vector<Row> rows_;
+    std::vector<std::size_t> offsets_, star_end_;
+    ExactNeighborhoodCache cache_;
+    Id active_ = none;
+    PscanOnFliResult result_;
+};
+} // namespace
+
+PscanOnFliResult run_ordered_scan(const FactorIndex& index, const SimilarityThreshold& threshold,
+                                  Count mu, Count cache_bytes, OrderedStats& stats,
+                                  const OrderedObserver& observe) {
+    pscan_mu_from_hinscan(mu);
+    if (!threshold.numerator || threshold.numerator > threshold.denominator)
+        throw std::invalid_argument("V2 requires epsilon in (0,1]");
+    stats = {};
+    if (mu > index.vertex_count()) {
+        PscanOnFliResult empty;
+        empty.is_core.resize(index.vertex_count(), false);
+        empty.core_cluster.assign(index.vertex_count(), none);
+        empty.noncore_clusters.resize(index.vertex_count());
+        empty.roles.assign(index.vertex_count(), PscanVertexRole::Outlier);
+        empty.stats.outlier_vertices = index.vertex_count();
+        return empty;
+    }
+    auto result = OrderedScan(index,threshold,mu,cache_bytes,stats,observe).run();
+    result.stats.candidate_vertices_emitted = stats.qualify_candidates +
+        stats.connect_candidates + stats.border_candidates;
+    return result;
+}
+
+} // namespace hinscan

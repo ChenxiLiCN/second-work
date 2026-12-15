@@ -1,6 +1,9 @@
 #include "hin/HinGraph.h"
 #include "index/FactorIndex.h"
 #include "scan/PscanOnFli.h"
+#ifdef HINSCAN_ORDERED_V2
+#include "scan/OrderedScan.h"
+#endif
 #include "scan/QueryProfile.h"
 #include <chrono>
 #include <iostream>
@@ -36,26 +39,67 @@ int main(int argc, char** argv) {
         const auto start = Clock::now();
         hinscan::profile::reset();
         const auto threshold = hinscan::SimilarityThreshold::parse(argv[3]);
-        std::size_t consumed = 0;
-        const auto mu = std::stoull(argv[4], &consumed);
-        if (consumed != std::string(argv[4]).size() || mu == 0 || argv[4][0] == '-')
-            throw std::invalid_argument("mu must be positive");
+        const std::string mu_text = argv[4];
+        if (mu_text.empty() || mu_text.find_first_not_of("0123456789") != std::string::npos)
+            throw std::invalid_argument("mu must be a positive integer");
+        const auto mu = std::stoull(mu_text);
         const auto pscan_mu = hinscan::pscan_mu_from_hinscan(mu);
         const auto graph = hinscan::HinGraph::load_binary(argv[1]);
         const auto path = hinscan::parse_meta_path(graph, argv[2]);
+#ifdef HINSCAN_ORDERED_V2
+        for (std::size_t i = 1; i < path.size(); ++i) {
+            if (path[i-1] == path[i])
+                throw std::invalid_argument("V2 requires inverse cross-type relations");
+        }
+#endif
         const auto loaded = Clock::now();
         const auto factor = hinscan::FactorIndex::build(graph, path);
         const auto built = Clock::now();
+#ifdef HINSCAN_ORDERED_V2
+        hinscan::OrderedStats ordered;
+        const auto result = hinscan::run_ordered_scan(factor, threshold, mu,
+            HINSCAN_CACHE_MIB * 1024ULL * 1024, ordered);
+#else
         const auto result = hinscan::run_pscan_on_fli(factor, threshold, pscan_mu,
             HINSCAN_CACHE_MIB * 1024ULL * 1024, nullptr, nullptr, true,
             static_cast<hinscan::BlockExecutionMode>(HINSCAN_BLOCK_MODE),
             HINSCAN_REVERSE_WITNESS != 0, HINSCAN_WITNESS_PREFIX != 0,
             HINSCAN_WITNESS_REUSE != 0);
+#endif
         const auto queried = Clock::now();
         hinscan::write_pscan_on_fli_results(argv[5], argv[3], mu, result);
         const auto saved = Clock::now();
         const auto& f = factor.stats();
         const auto& q = result.stats;
+#ifdef HINSCAN_ORDERED_V2
+        std::cout << "algorithm=ordered_v2\n"
+                  << "target_vertices=" << factor.vertex_count() << '\n'
+                  << "order_bytes=" << ordered.order_bytes << '\n'
+                  << "order_ms=" << ordered.order_ms << '\n'
+                  << "qualification_ms=" << ordered.qualification_ms << '\n'
+                  << "connection_ms=" << ordered.connection_ms << '\n'
+                  << "membership_ms=" << ordered.membership_ms << '\n'
+                  << "qualify_checks=" << ordered.qualify_checks << '\n'
+                  << "connect_checks=" << ordered.connect_checks << '\n'
+                  << "border_checks=" << ordered.border_checks << '\n'
+                  << "qualify_candidates=" << ordered.qualify_candidates << '\n'
+                  << "connect_candidates=" << ordered.connect_candidates << '\n'
+                  << "border_candidates=" << ordered.border_candidates << '\n'
+                  << "incoming_decisions=" << ordered.incoming << '\n'
+                  << "covered_pairs=" << ordered.covered << '\n'
+                  << "cut_skipped=" << ordered.cut_skipped << '\n'
+                  << "same_component=" << ordered.same_component << '\n'
+                  << "positive_capacity=" << ordered.capacity << '\n'
+                  << "peak_saved=" << ordered.peak_saved << '\n'
+                  << "positive_bytes=" << ordered.positive_bytes << '\n'
+                  << "boundary_bytes=" << ordered.boundary_bytes << '\n'
+                  << "core_view_bytes=" << ordered.core_view_bytes << '\n'
+                  << "spilled_rows=" << ordered.spilled_rows << '\n'
+                  << "spill_owned_pairs=" << ordered.spill_owned_pairs << '\n'
+                  << "rechecks=" << ordered.rechecks << '\n'
+                  << "connect_rechecks=" << ordered.connect_rechecks << '\n'
+                  << "border_rechecks=" << ordered.border_rechecks << '\n';
+#endif
 #ifdef HINSCAN_SHARED_GROUPS
         if (!q.shared_groups) throw std::logic_error("missing shared group diagnostic");
         hinscan::write_shared_group_report(*q.shared_groups,argv[5]);

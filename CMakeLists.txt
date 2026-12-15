@@ -89,6 +89,7 @@ endif()
 
 add_library(pscan_on_fli_core
     src/scan/AnchorFilter.cpp
+    src/scan/OrderedScan.cpp
     src/scan/PscanOnFli.cpp
     src/scan/ExactNeighborhoodCache.cpp
     src/scan/RegionCompletion.cpp
@@ -161,6 +162,12 @@ add_executable(bri_query_core_witness_prefix src/tools/bri_query_index.cpp)
 target_compile_definitions(bri_query_core_witness_prefix PRIVATE HINSCAN_BLOCK_MODE=9 HINSCAN_WITNESS_PREFIX=1)
 target_link_libraries(bri_query_core_witness_prefix PRIVATE pscan_on_fli_core)
 set_target_properties(bri_query_core_witness_prefix PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+add_executable(bri_query_ordered_v2 src/tools/bri_query_index.cpp)
+target_compile_definitions(bri_query_ordered_v2 PRIVATE
+    HINSCAN_BLOCK_MODE=9 HINSCAN_WITNESS_PREFIX=1 HINSCAN_ORDERED_V2=1)
+target_link_libraries(bri_query_ordered_v2 PRIVATE pscan_on_fli_core)
+set_target_properties(bri_query_ordered_v2 PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 add_executable(bri_query_core_witness_reuse src/tools/bri_query_index.cpp)
 target_compile_definitions(bri_query_core_witness_reuse PRIVATE
