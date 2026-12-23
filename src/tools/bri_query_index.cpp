@@ -1,7 +1,7 @@
 #include "hin/HinGraph.h"
 #include "index/FactorIndex.h"
 #include "scan/PscanOnFli.h"
-#ifdef HINSCAN_ORDERED_V2
+#ifdef HINSCAN_ORDERED_BOUNDS
 #include "scan/OrderedScan.h"
 #endif
 #include "scan/QueryProfile.h"
@@ -46,19 +46,20 @@ int main(int argc, char** argv) {
         const auto pscan_mu = hinscan::pscan_mu_from_hinscan(mu);
         const auto graph = hinscan::HinGraph::load_binary(argv[1]);
         const auto path = hinscan::parse_meta_path(graph, argv[2]);
-#ifdef HINSCAN_ORDERED_V2
+#ifdef HINSCAN_ORDERED_BOUNDS
         for (std::size_t i = 1; i < path.size(); ++i) {
             if (path[i-1] == path[i])
-                throw std::invalid_argument("V2 requires inverse cross-type relations");
+                throw std::invalid_argument("ordered queries require inverse cross-type relations");
         }
 #endif
         const auto loaded = Clock::now();
         const auto factor = hinscan::FactorIndex::build(graph, path);
         const auto built = Clock::now();
-#ifdef HINSCAN_ORDERED_V2
+#ifdef HINSCAN_ORDERED_BOUNDS
         hinscan::OrderedStats ordered;
         const auto result = hinscan::run_ordered_scan(factor, threshold, mu,
-            HINSCAN_CACHE_MIB * 1024ULL * 1024, ordered);
+            HINSCAN_CACHE_MIB * 1024ULL * 1024, ordered, {},
+            hinscan::OrderedBounds::HINSCAN_ORDERED_BOUNDS);
 #else
         const auto result = hinscan::run_pscan_on_fli(factor, threshold, pscan_mu,
             HINSCAN_CACHE_MIB * 1024ULL * 1024, nullptr, nullptr, true,
@@ -71,8 +72,14 @@ int main(int argc, char** argv) {
         const auto saved = Clock::now();
         const auto& f = factor.stats();
         const auto& q = result.stats;
-#ifdef HINSCAN_ORDERED_V2
-        std::cout << "algorithm=ordered_v2\n"
+#ifdef HINSCAN_ORDERED_BOUNDS
+        std::cout << "algorithm=" << HINSCAN_ORDERED_NAME << '\n'
+                  << "posting_accepts=" << ordered.posting_accepts << '\n'
+                  << "disjoint_accepts=" << ordered.disjoint_accepts << '\n'
+                  << "disjoint_rejects=" << ordered.disjoint_rejects << '\n'
+                  << "qualify_predicates=" << ordered.qualify_predicates << '\n'
+                  << "summary_bytes=" << ordered.summary_bytes << '\n'
+                  << "summary_ms=" << ordered.summary_ms << '\n'
                   << "target_vertices=" << factor.vertex_count() << '\n'
                   << "order_bytes=" << ordered.order_bytes << '\n'
                   << "order_ms=" << ordered.order_ms << '\n'

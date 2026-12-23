@@ -227,13 +227,16 @@ class FactorQuery:
         self.stats["covered"] += 1
         return True
 
+    def _initial_noncore(self):
+        return {i for i, d in enumerate(self.degree) if d < self.mu}
+
     def _qualify(self):
         self.core = self._seed()
         self.saved = [[] for _ in range(self.k)]
         self.spilled, self.exhausted = set(), set()
         self.boundary = [-1]*self.k
         lower, upper = self.weight.copy(), self.degree.copy()
-        decided = self.core | {i for i, d in enumerate(upper) if d < self.mu}
+        decided = self.core | self._initial_noncore()
         stored = 0
         for i in range(self.k):
             if i in decided:

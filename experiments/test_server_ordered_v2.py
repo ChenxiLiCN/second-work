@@ -16,7 +16,7 @@ import run_server_ordered_v2 as runner
 
 class OrderedRunnerTests(unittest.TestCase):
     def test_reject_bad_modes_and_inconsistent_counters(self):
-        m = {key: "0" for key in runner.COMMON + runner.ORDERED}
+        m = {key: "0" for key in runner.COMMON + runner.ORDERED + runner.MERGE}
         m.update(status=0, block_mode="9", semantics_version="hinscan_nonindependent_v1",
                  mu_counts_self="1", mu="5", pscan_other_mu="4", witness_prefix="1",
                  witness_reuse="0", reverse_witness="0", cache_budget_mib="32",
@@ -66,8 +66,15 @@ class OrderedRunnerTests(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get("ORDERED_BIN_DIR"), "requires compiled query programs")
     def test_archive_from_real_query_binaries(self):
+        self.check_archive("v2", runner.PROGRAMS)
+
+    @unittest.skipUnless(os.environ.get("V3A_BIN_DIR"), "requires compiled V3-A programs")
+    def test_v3a_archive(self):
+        self.check_archive("v3a", runner.V3_PROGRAMS)
+
+    def check_archive(self, suite, programs):
         # Substitute only the Linux resource wrapper and the already completed build.
-        binaries = Path(os.environ["ORDERED_BIN_DIR"]).resolve()
+        binaries = Path(os.environ["V3A_BIN_DIR" if suite == "v3a" else "ORDERED_BIN_DIR"]).resolve()
         def local_measure(prefix, command, limit):
             log = prefix.with_suffix(".log")
             execute(command, log)
@@ -87,7 +94,7 @@ class OrderedRunnerTests(unittest.TestCase):
             write_hin(case/"raw", *incidence(fixture["n"], fixture["edges"]))
             ext = ".exe" if os.name == "nt" else ""
             execute([binaries/("bri_build_core_index"+ext), case/"raw", index], case/"build.log")
-            execute([binaries/(runner.PROGRAMS["prefix"]+ext),index,path,"0.5",5,labels],case/"ref.log")
+            execute([binaries/(programs["v2"]+ext),index,path,"0.5",5,labels],case/"ref.log")
             ref = runner.hashes(labels,"0.5")
             runner.save_json(source/"environment.json",
                              dict(version="majority_v1",mu=5,cases={"toy":[[path,"0.5"]]}))
@@ -101,15 +108,17 @@ class OrderedRunnerTests(unittest.TestCase):
                  patch.dict(runner.CASES,{"toy":(path,"0.5")}, clear=True), \
                  patch.object(runner,"measured",local_measure), \
                  patch.object(runner,"build_and_verify",return_value=binaries):
-                self.assertEqual(runner.main(),0)
+                self.assertEqual(runner.main(suite),0)
             with tarfile.open(next(root.glob("*.tar.gz"))) as archive:
                 paths = {Path(n).name:n for n in archive.getnames()}
                 self.assertTrue(json.load(archive.extractfile(paths["status.json"]))["all_passed"])
                 with io.TextIOWrapper(archive.extractfile(paths["summary.tsv"])) as table:
                     rows = list(csv.DictReader(table,delimiter="\t"))
-                self.assertEqual([row["variant"] for row in rows],list(runner.PROGRAMS))
+                self.assertEqual([row["variant"] for row in rows],list(programs))
+                self.assertEqual(float(rows[0]["speedup_vs_v2"]) if suite=="v3a" else
+                                 float(rows[1]["speedup_vs_prefix"]),1)
                 self.assertEqual(rows[-1]["rechecks"],"0")
-                self.assertTrue(all(label+".log" in paths for label in runner.PROGRAMS))
+                self.assertTrue(all(label+".log" in paths for label in programs))
                 self.assertFalse(any(n.endswith((".bri",".mgi",".txt")) for n in paths))
 
     @unittest.skipUnless(os.environ.get("ORDERED_BIN_DIR"), "requires compiled query programs")
@@ -165,6 +174,40 @@ class OrderedRunnerTests(unittest.TestCase):
                         hashes.append(runner.hashes(out,eps,mu))
                     self.assertTrue(all(h == hashes[0] for h in hashes))
                     self.assertEqual(before,runner.digest(index))
+
+    @unittest.skipUnless(os.environ.get("V3A_BIN_DIR"), "requires compiled V3-A programs")
+    def test_v3a_duplicate_postings_and_counter_audit(self):
+        binaries = Path(os.environ["V3A_BIN_DIR"])
+        ext = ".exe" if os.name == "nt" else ""
+        postings = [[1,4],[0,1,3,4,6],[0,1,5,6],[1,5,7,8],[0,6,7]]
+        pairs = [(u,w) for w, row in enumerate(postings) for u in row]
+        graph = ([9,5],[(0,1,pairs+pairs[:2])])
+        rows = full_path_rows(*graph,"A-B-A")
+        eps = "0.8"
+        truth = reference(rows,eps,5)
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            index = base/"base.bri"
+            write_hin(base/"raw",*graph)
+            execute([binaries/("bri_build_core_index"+ext),base/"raw",index],base/"build.log")
+            records = []
+            for label,name in runner.V3_PROGRAMS.items():
+                log, out = base/(label+".log"), base/label
+                execute([binaries/(name+ext),index,"A-B-A",eps,5,out],log)
+                self.assertEqual(read_result(out/"result-0.8-5.txt",9),cluster_part(truth))
+                self.assertEqual(read_roles(out/"roles-0.8-5.txt",9)["roles"],truth["roles"])
+                metrics = dict(runner.fields(log),status=0,max_rss_kb="1")
+                values = runner.validate(label,metrics)
+                records.append(dict(variant=label, **values))
+            self.assertEqual([r["exact_similarity_checks"] for r in records],[17,10,3])
+            self.assertEqual(records[-1]["disjoint_accepts"],3)
+            self.assertEqual(records[-1]["disjoint_rejects"],4)
+            runner.check_merge_counts(records)
+            for field in ("disjoint_rejects","qualify_candidates","rechecks"):
+                bad = [dict(row) for row in records]
+                bad[-1][field] += 1
+                with self.assertRaises(ValueError):
+                    runner.check_merge_counts(bad)
 
 
 if __name__ == "__main__":

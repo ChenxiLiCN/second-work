@@ -102,6 +102,12 @@ OrderedStats verify_ordered(const FactorIndex& factor, const SimilarityThreshold
     // Dense pair history exists only in the small-graph verifier.
     const auto n = rows.size();
     std::vector<unsigned char> history(n*n);
+    struct Decision {
+        VertexId left, right;
+        OrderedPhase phase;
+        bool similar;
+    };
+    std::vector<Decision> sequence;
     std::uint64_t calls = 0, repeated = 0;
     auto trace = [&](VertexId i, VertexId j, OrderedPhase phase, bool similar) {
         require(i != j && std::binary_search(rows[i].begin(), rows[i].end(), j),
@@ -117,6 +123,7 @@ OrderedStats verify_ordered(const FactorIndex& factor, const SimilarityThreshold
             ++repeated;
         }
         mask |= phase == OrderedPhase::Qualification ? 1 : 2;
+        sequence.push_back({i,j,phase,similar});
         ++calls;
     };
     OrderedStats stats;
@@ -133,6 +140,29 @@ OrderedStats verify_ordered(const FactorIndex& factor, const SimilarityThreshold
     require(stats.peak_saved <= n*std::min<std::uint64_t>(4,mu-1) &&
             result.stats.sparse_certificate_table_bytes == 0, "V2 record storage");
     require(mu > 5 || (!stats.spilled_rows && !repeated), "V2 overflow under four slots");
+    for (const auto mode : {OrderedBounds::LargestPosting, OrderedBounds::Disjoint}) {
+        std::size_t cursor = 0;
+        auto replay = [&](VertexId i, VertexId j, OrderedPhase phase, bool similar) {
+            require(cursor < sequence.size(), "V3-A extra decision");
+            const auto& expected_pair = sequence[cursor++];
+            require(expected_pair.left == i && expected_pair.right == j &&
+                    expected_pair.phase == phase && expected_pair.similar == similar,
+                    "V3-A decision or order differs from V2");
+        };
+        OrderedStats variant;
+        const auto got = run_ordered_scan(factor,eps,mu,budget,variant,replay,mode);
+        compare(got,expected);
+        require(cursor == sequence.size(), "V3-A missing decision");
+        require(variant.rechecks == stats.rechecks && variant.spilled_rows == stats.spilled_rows &&
+                variant.peak_saved == stats.peak_saved, "V3-A changed ordered records");
+        require(variant.posting_accepts + variant.disjoint_accepts + variant.disjoint_rejects +
+                got.stats.exact_similarity_checks == result.stats.exact_similarity_checks,
+                "V3-A incorrect number of bypassed predicates");
+        if (mode == OrderedBounds::LargestPosting) {
+            require(!variant.disjoint_accepts && !variant.disjoint_rejects &&
+                    !variant.summary_bytes, "A1 used A2 summary");
+        }
+    }
     return stats;
 }
 
@@ -529,6 +559,10 @@ int main(int argc, char** argv) {
         }
         require(new_core_cases>0, "stronger certificate never exercised");
         std::cout << "ordered_v2_cases=" << ordered_cases << "\nordered_v2_spill_cases=2\n";
+        std::cout << "ordered_v3a1_cases=" << ordered_cases
+                  << "\nordered_v3a2_cases=" << ordered_cases
+                  << "\nordered_v3a_spill_cases=4\n";
+        cluster_cases += 2*ordered_cases;
         require(lean_sparse_clears>0 && lean_full_writes>0, "lean activation branch coverage");
         std::cout << "lean_cases=" << lean_cases << "\nlean_sparse_clears=" << lean_sparse_clears
                   << "\nlean_full_writes=" << lean_full_writes << '\n';
