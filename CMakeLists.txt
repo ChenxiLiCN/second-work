@@ -174,6 +174,8 @@ endfunction()
 add_ordered_query(v2 None)
 add_ordered_query(v3a1 LargestPosting)
 add_ordered_query(v3a2 Disjoint)
+add_ordered_query(v3a4s Shared)
+add_ordered_query(v3a4d Duplicate)
 add_executable(bri_query_core_witness_reuse src/tools/bri_query_index.cpp)
 target_compile_definitions(bri_query_core_witness_reuse PRIVATE
     HINSCAN_BLOCK_MODE=9 HINSCAN_WITNESS_PREFIX=1 HINSCAN_WITNESS_REUSE=1)

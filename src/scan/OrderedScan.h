@@ -6,7 +6,7 @@
 namespace hinscan {
 
 enum class OrderedPhase { Qualification, Connection, Border };
-enum class OrderedBounds { None, LargestPosting, Disjoint };
+enum class OrderedBounds { None, LargestPosting, Disjoint, Shared, Duplicate };
 
 struct OrderedStats {
     std::uint64_t qualify_checks = 0, connect_checks = 0, border_checks = 0;
@@ -18,6 +18,8 @@ struct OrderedStats {
     double order_ms = 0, qualification_ms = 0, connection_ms = 0, membership_ms = 0;
     std::uint64_t posting_accepts = 0, disjoint_accepts = 0, disjoint_rejects = 0;
     std::uint64_t qualify_predicates = 0, summary_bytes = 0;
+    std::uint64_t endpoint_accepts = 0, containment_accepts = 0, initial_accepts = 0;
+    std::uint64_t qualify_prefix_checks = 0, qualify_prefix_reads = 0, qualify_full_checks = 0;
     double summary_ms = 0;
 };
 

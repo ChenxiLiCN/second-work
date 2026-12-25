@@ -72,9 +72,14 @@ class OrderedRunnerTests(unittest.TestCase):
     def test_v3a_archive(self):
         self.check_archive("v3a", runner.V3_PROGRAMS)
 
+    @unittest.skipUnless(os.environ.get("V3A4_BIN_DIR"), "requires compiled A4 programs")
+    def test_v3a4_archive(self):
+        self.check_archive("v3a4", runner.A4_PROGRAMS)
+
     def check_archive(self, suite, programs):
         # Substitute only the Linux resource wrapper and the already completed build.
-        binaries = Path(os.environ["V3A_BIN_DIR" if suite == "v3a" else "ORDERED_BIN_DIR"]).resolve()
+        binaries = Path(os.environ[{"v2":"ORDERED_BIN_DIR","v3a":"V3A_BIN_DIR",
+                                    "v3a4":"V3A4_BIN_DIR"}[suite]]).resolve()
         def local_measure(prefix, command, limit):
             log = prefix.with_suffix(".log")
             execute(command, log)
@@ -94,7 +99,7 @@ class OrderedRunnerTests(unittest.TestCase):
             write_hin(case/"raw", *incidence(fixture["n"], fixture["edges"]))
             ext = ".exe" if os.name == "nt" else ""
             execute([binaries/("bri_build_core_index"+ext), case/"raw", index], case/"build.log")
-            execute([binaries/(programs["v2"]+ext),index,path,"0.5",5,labels],case/"ref.log")
+            execute([binaries/("bri_query_ordered_v2"+ext),index,path,"0.5",5,labels],case/"ref.log")
             ref = runner.hashes(labels,"0.5")
             runner.save_json(source/"environment.json",
                              dict(version="majority_v1",mu=5,cases={"toy":[[path,"0.5"]]}))
@@ -115,8 +120,21 @@ class OrderedRunnerTests(unittest.TestCase):
                 with io.TextIOWrapper(archive.extractfile(paths["summary.tsv"])) as table:
                     rows = list(csv.DictReader(table,delimiter="\t"))
                 self.assertEqual([row["variant"] for row in rows],list(programs))
-                self.assertEqual(float(rows[0]["speedup_vs_v2"]) if suite=="v3a" else
-                                 float(rows[1]["speedup_vs_prefix"]),1)
+                baseline = {"v2":"prefix","v3a":"v2","v3a4":"v3a2"}[suite]
+                self.assertEqual(float(rows[list(programs).index(baseline)]["speedup_vs_"+baseline]),1)
+                if suite=="v3a4":
+                    for key in ("budget_updates","qualify_prefix_reads","adaptive_full_checks",
+                                "shared_entries_saved","initial_accepts","summary_bytes"):
+                        self.assertIn(key,rows[0])
+                    records = [dict(variant=r["variant"], **{k:int(r[k]) for k in
+                               runner.COMMON+runner.ORDERED+runner.MERGE+runner.A4_FIELDS
+                               if not k.endswith("_ms")}) for r in rows]
+                    for key in ("qualify_checks","disjoint_rejects","budget_rejects",
+                                "initial_accepts","qualify_full_checks","shared_entries_saved"):
+                        bad = [dict(row) for row in records]
+                        bad[1][key] += 1
+                        with self.assertRaises(ValueError,msg=key):
+                            runner.check_a4_counts(bad)
                 self.assertEqual(rows[-1]["rechecks"],"0")
                 self.assertTrue(all(label+".log" in paths for label in programs))
                 self.assertFalse(any(n.endswith((".bri",".mgi",".txt")) for n in paths))

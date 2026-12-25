@@ -26,6 +26,8 @@ struct ExactNeighborhoodCacheStats {
     std::uint64_t reverse_witness_units = 0, reverse_witness_completions = 0;
     std::uint64_t reverse_witness_hits = 0;
     std::uint64_t witness_prefix_stops = 0, witness_prefix_resumes = 0;
+    std::uint64_t shared_entries_saved = 0, budget_updates = 0;
+    std::uint64_t budget_accepts = 0, budget_rejects = 0;
     std::uint64_t witness_reuse_checks = 0, witness_reuse_rejects = 0;
     std::uint64_t witness_bitmap_bytes = 0, witness_bitmap_build_entries = 0;
     std::uint64_t witness_bitmap_checks = 0, witness_bitmap_words = 0;
@@ -43,6 +45,15 @@ struct ExactNeighborhoodCacheStats {
     double resume_replay_ms=0, resume_save_ms=0;
 };
 
+// Only valid for the current qualification source and an adjacent candidate.
+// The tags belong to OrderedScan and are never retained by the cache.
+struct QualificationEvidence {
+    const std::vector<VertexId>& source_tags;
+    VertexId source;
+    bool use_budget;
+    std::uint64_t slack = 0, max_missing = 0;
+};
+
 // Query-local exact neighborhoods and pair bounds; nothing is persisted in
 // the offline index. Optional partial rows share the SAME LRU byte budget.
 class ExactNeighborhoodCache {
@@ -55,10 +66,13 @@ public:
                            bool witness_prefix = false, bool witness_reuse = false);
     void activate(VertexId vertex);
     bool check(VertexId right, std::uint64_t required);
+    bool check_qualified(VertexId right, std::uint64_t required, const QualificationEvidence& evidence);
     const ExactNeighborhoodCacheStats& stats() const { return stats_; }
     std::uint64_t workspace_bytes() const;
 
 private:
+    template<bool qualified>
+    bool check_impl(VertexId right, std::uint64_t required, const QualificationEvidence* evidence);
     enum class Kind { List, SparseBitmap, DenseBitmap };
     struct Row {
         Kind kind = Kind::List;

@@ -591,6 +591,19 @@ std::uint64_t ExactNeighborhoodCache::count_witness(VertexId w) {
 }
 
 bool ExactNeighborhoodCache::check(VertexId right, std::uint64_t required) {
+    return check_impl<false>(right,required,nullptr);
+}
+
+bool ExactNeighborhoodCache::check_qualified(VertexId right, std::uint64_t required,
+                                              const QualificationEvidence& evidence) {
+    if (witness_prefix_offsets_.empty() || canonical_[evidence.source] != active_vertex_)
+        throw std::logic_error("invalid qualification source or prefix mode");
+    return check_impl<true>(right,required,&evidence);
+}
+
+template<bool qualified>
+bool ExactNeighborhoodCache::check_impl(VertexId right, std::uint64_t required,
+                                        const QualificationEvidence* evidence) {
     HIN_PROFILE_SCOPE(AdaptiveCheck);
     if (active_vertex_ == missing) throw std::logic_error("no active neighborhood");
     if (canonical_[right] == active_vertex_) {
@@ -652,8 +665,29 @@ bool ExactNeighborhoodCache::check(VertexId right, std::uint64_t required) {
                 }
             }
         }
+        std::uint64_t seen_missing = 0, max_missing = 0;
+        if constexpr (qualified) max_missing = evidence->max_missing;
         for (const auto w : index_.witnesses(right_vertex)) {
-            if (!witness_prefix_offsets_.empty()) {
+            bool shared = false;
+            if constexpr (qualified) {
+                shared = evidence->source_tags[w] == evidence->source;
+                if (shared) {
+                    // S(w) is contained in the active closed neighborhood.
+                    const auto size = index_.posting(w).size();
+                    auto& offset = witness_prefix_offsets_[w];
+                    const auto old = witness_epochs_[w] == witness_epoch_ ? offset : 0U;
+                    if (old == size) ++stats_.witness_count_hits;
+                    else {
+                        stats_.shared_entries_saved += size-old;
+                        ++stats_.witness_counts_built;
+                    }
+                    witness_epochs_[w] = witness_epoch_;
+                    offset = static_cast<std::uint32_t>(size);
+                    witness_counts_[w] = size;
+                } else {
+                    count_witness_prefix(w,missing_limit);
+                }
+            } else if (!witness_prefix_offsets_.empty()) {
                 count_witness_prefix(w, missing_limit);
             } else if (witness_epochs_[w] == witness_epoch_) {
                 ++stats_.witness_count_hits;
@@ -700,6 +734,34 @@ bool ExactNeighborhoodCache::check(VertexId right, std::uint64_t required) {
                 ++stats_.witness_bound_accepts;
                 remember(lower, std::min(index_.degree(active_vertex_), right_degree));
                 return true;
+            }
+            if constexpr (qualified) {
+                if (evidence->use_budget && !shared) {
+                    // An incomplete prefix already returned via single-table exclusion.
+                    // Replace the private table's |S|-1 allowance exactly once.
+                    const auto hits = witness_counts_[w];
+                    const auto length = index_.posting(w).size();
+                    if (witness_prefix_offsets_[w] != length || !hits || hits-1 > max_missing)
+                        throw std::logic_error("invalid completed private posting");
+                    ++stats_.budget_updates;
+                    seen_missing += length-hits;
+                    max_missing -= hits-1;
+                    if (seen_missing > evidence->slack) {
+                        const auto distinct = seen_missing-evidence->slack;
+                        if (distinct >= missing_limit) {
+                            ++stats_.budget_rejects;
+                            ++stats_.witness_bound_rejects;
+                            remember(lower, right_degree-distinct);
+                            return false;
+                        }
+                    }
+                    if (max_missing < missing_limit) {
+                        ++stats_.budget_accepts;
+                        ++stats_.witness_bound_accepts;
+                        remember(right_degree-max_missing, std::min(index_.degree(active_vertex_), right_degree));
+                        return true;
+                    }
+                }
             }
         }
         upper = std::min(upper, index_.degree(active_vertex_));

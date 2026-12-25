@@ -55,7 +55,15 @@ struct Cursor {
 struct Evidence {
     Count largest = 0;
     Count shared = 0;
+    Count tables = 0, shared_length = 0;
+    bool owns_left = false, owns_right = false;
 };
+
+template<OrderedBounds mode>
+constexpr bool a4 = mode == OrderedBounds::Shared || mode == OrderedBounds::Duplicate;
+
+template<OrderedBounds mode>
+constexpr bool disjoint = mode == OrderedBounds::Disjoint || a4<mode>;
 
 class OrderedScan {
 public:
@@ -78,6 +86,8 @@ public:
             case OrderedBounds::None: qualify<OrderedBounds::None>(); break;
             case OrderedBounds::LargestPosting: qualify<OrderedBounds::LargestPosting>(); break;
             case OrderedBounds::Disjoint: qualify<OrderedBounds::Disjoint>(); break;
+            case OrderedBounds::Shared: qualify<OrderedBounds::Shared>(); break;
+            case OrderedBounds::Duplicate: qualify<OrderedBounds::Duplicate>(); break;
             default: throw std::invalid_argument("invalid ordered bounds mode");
         }
         metrics.prune_ms = elapsed(start);
@@ -154,10 +164,16 @@ private:
         }
     }
 
+    template<OrderedBounds bounds>
     void prepare_disjoint() {
         const auto start = Clock::now();
         bucket_.resize(index_.center_count());
         residual_.resize(n_);
+        if constexpr (a4<bounds>) {
+            owners_.resize(n_);
+            source_tags_.assign(index_.center_count(),none);
+        }
+        if constexpr (bounds == OrderedBounds::Duplicate) lengths_.resize(n_);
         // A vertex belongs to its longest posting, breaking ties by witness ID.
         // Thus bucket counts can be added even if the postings themselves overlap.
         for (Id u = 0; u < n_; ++u) {
@@ -171,15 +187,21 @@ private:
                 }
             }
             if (owner != none) ++bucket_[owner];
+            if constexpr (a4<bounds>) owners_[u] = owner;
         }
         for (Id u = 0; u < n_; ++u) {
             Count covered = 0;
-            for (Id w : index_.witnesses(u)) covered += bucket_[w];
+            for (Id w : index_.witnesses(u)) {
+                covered += bucket_[w];
+                if constexpr (bounds == OrderedBounds::Duplicate)
+                    lengths_[u] += index_.posting(w).size();
+            }
             if (covered > index_.degree(u))
                 throw std::logic_error("disjoint cover exceeds closed degree");
             residual_[u] = static_cast<Id>(index_.degree(u) - covered);
         }
-        stats_.summary_bytes = (bucket_.capacity() + residual_.capacity()) * sizeof(Id);
+        stats_.summary_bytes = (bucket_.capacity() + residual_.capacity() +
+            owners_.capacity() + source_tags_.capacity()) * sizeof(Id) + lengths_.capacity()*sizeof(Count);
         stats_.summary_ms = elapsed(start);
     }
 
@@ -201,7 +223,7 @@ private:
                 need_predicate = false;
             }
         }
-        if constexpr (bounds == OrderedBounds::Disjoint) {
+        if constexpr (disjoint<bounds>) {
             // Every common neighbor outside the shared buckets is uncovered
             // on at least one side. Equality of the upper bound is inconclusive.
             if (need_predicate && evidence.shared >= required) {
@@ -213,6 +235,28 @@ private:
                 similar = false;
             }
         }
+        QualificationEvidence proof{source_tags_,u,bounds == OrderedBounds::Duplicate};
+        if constexpr (a4<bounds>) {
+            if (need_predicate) {
+                const Count k = index_.witnesses(v).size();
+                if (evidence.shared + !evidence.owns_left + !evidence.owns_right >= required) {
+                    ++stats_.endpoint_accepts;
+                    need_predicate = false;
+                } else if (evidence.tables == k || evidence.tables == index_.witnesses(u).size()) {
+                    // The degree window already guarantees min(a,b) >= required.
+                    ++stats_.containment_accepts;
+                    need_predicate = false;
+                } else if constexpr (bounds == OrderedBounds::Duplicate) {
+                    // Duplicates of v and u are hits. Shared postings cannot miss.
+                    proof.slack = lengths_[v] - b - (k-1) - (evidence.tables-1);
+                    proof.max_missing = lengths_[v] - evidence.shared_length - (k-evidence.tables);
+                    if (proof.max_missing <= b-required) {
+                        ++stats_.initial_accepts;
+                        need_predicate = false;
+                    }
+                }
+            }
+        }
         if (need_predicate) {
             if (phase == OrderedPhase::Qualification) ++stats_.qualify_predicates;
             if (active_ != u) {
@@ -220,7 +264,8 @@ private:
                 active_ = u;
             }
             ++result_.stats.exact_similarity_checks;
-            similar = cache_.check(v, required);
+            if constexpr (a4<bounds>) similar = cache_.check_qualified(v, required, proof);
+            else similar = cache_.check(v, required);
         }
         if (observer_) observer_(u,v,phase,similar);
         return similar;
@@ -250,11 +295,14 @@ private:
     }
 
     // The FLI lists original IDs in the same (closed degree, ID) order as rank_.
-    void start_row(Id u, std::vector<Cursor>& heap) const {
+    template<OrderedBounds bounds>
+    void start_row(Id u, std::vector<Cursor>& heap) {
         heap.clear();
         const auto range = windows_[u];
         const auto by_rank = [&](Id vertex, Id r) { return rank_[vertex] < r; };
         for (auto w : index_.witnesses(u)) {
+            // Each original source starts at most once during qualification.
+            if constexpr (a4<bounds>) source_tags_[w] = u;
             const auto& list = index_.degree_ordered_posting(w);
             const auto first = std::lower_bound(list.begin(), list.end(), range.begin, by_rank);
             const auto last = std::lower_bound(first, list.end(), range.end, by_rank);
@@ -265,7 +313,7 @@ private:
     }
 
     template<OrderedBounds bounds>
-    Id pop_candidate(std::vector<Cursor>& heap, Evidence& evidence) {
+    Id pop_candidate(Id u, std::vector<Cursor>& heap, Evidence& evidence) {
         const auto r = heap.front().rank;
         do {
             std::pop_heap(heap.begin(), heap.end());
@@ -274,8 +322,14 @@ private:
                 // Use the full posting, not the degree-compatible slice.
                 const Count size = index_.posting(entry.witness).size();
                 evidence.largest = std::max(evidence.largest, size);
+                if constexpr (bounds == OrderedBounds::Duplicate) evidence.shared_length += size;
             }
-            if constexpr (bounds == OrderedBounds::Disjoint)
+            if constexpr (a4<bounds>) {
+                ++evidence.tables;
+                evidence.owns_left |= entry.witness == owners_[u];
+                evidence.owns_right |= entry.witness == owners_[order_[r]];
+            }
+            if constexpr (disjoint<bounds>)
                 evidence.shared += bucket_[entry.witness];
             ++result_.stats.degree_bucket_posting_entries_read;
             if (++entry.next == entry.end) {
@@ -290,7 +344,7 @@ private:
 
     template<OrderedBounds bounds>
     void qualify() {
-        if constexpr (bounds == OrderedBounds::Disjoint) prepare_disjoint();
+        if constexpr (disjoint<bounds>) prepare_disjoint<bounds>();
         const auto start = Clock::now();
         std::vector<Id> lower(n_,1), upper(n_);
         for (Id u : order_) upper[u] = static_cast<Id>(index_.degree(u));
@@ -305,11 +359,11 @@ private:
         for (Id u : order_) {
             auto& row = rows_[u];
             if (row.state != State::Pending) continue;
-            start_row(u,heap);
+            start_row<bounds>(u,heap);
             Count owned = 0;
             while (!heap.empty() && row.state == State::Pending) {
                 Evidence evidence;
-                const Id v = pop_candidate<bounds>(heap, evidence);
+                const Id v = pop_candidate<bounds>(u,heap,evidence);
                 if (u == v) continue;
                 ++stats_.qualify_candidates;
                 row.cut = rank_[v]+1;
@@ -331,9 +385,16 @@ private:
             }
         }
         stats_.qualification_ms = elapsed(start);
-        if constexpr (bounds == OrderedBounds::Disjoint) {
+        const auto& c = cache_.stats();
+        stats_.qualify_prefix_checks = c.witness_bound_checks;
+        stats_.qualify_prefix_reads = c.witness_entries_read;
+        stats_.qualify_full_checks = c.list_checks + c.bitmap_checks + c.streaming_checks;
+        if constexpr (disjoint<bounds>) {
             std::vector<Id>().swap(bucket_);
             std::vector<Id>().swap(residual_);
+            std::vector<Id>().swap(owners_);
+            std::vector<Id>().swap(source_tags_);
+            std::vector<Count>().swap(lengths_);
         }
     }
 
@@ -491,7 +552,8 @@ private:
     OrderedStats& stats_;
     const OrderedObserver& observer_;
     std::vector<Id> order_, rank_, positives_, core_ranks_;
-    std::vector<Id> bucket_, residual_;
+    std::vector<Id> bucket_, residual_, owners_, source_tags_;
+    std::vector<Count> lengths_;
     std::vector<Window> windows_;
     std::vector<Row> rows_;
     std::vector<std::size_t> offsets_, star_end_;

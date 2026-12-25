@@ -140,7 +140,8 @@ OrderedStats verify_ordered(const FactorIndex& factor, const SimilarityThreshold
     require(stats.peak_saved <= n*std::min<std::uint64_t>(4,mu-1) &&
             result.stats.sparse_certificate_table_bytes == 0, "V2 record storage");
     require(mu > 5 || (!stats.spilled_rows && !repeated), "V2 overflow under four slots");
-    for (const auto mode : {OrderedBounds::LargestPosting, OrderedBounds::Disjoint}) {
+    for (const auto mode : {OrderedBounds::LargestPosting, OrderedBounds::Disjoint,
+                            OrderedBounds::Shared, OrderedBounds::Duplicate}) {
         std::size_t cursor = 0;
         auto replay = [&](VertexId i, VertexId j, OrderedPhase phase, bool similar) {
             require(cursor < sequence.size(), "V3-A extra decision");
@@ -156,12 +157,24 @@ OrderedStats verify_ordered(const FactorIndex& factor, const SimilarityThreshold
         require(variant.rechecks == stats.rechecks && variant.spilled_rows == stats.spilled_rows &&
                 variant.peak_saved == stats.peak_saved, "V3-A changed ordered records");
         require(variant.posting_accepts + variant.disjoint_accepts + variant.disjoint_rejects +
+                variant.endpoint_accepts + variant.containment_accepts + variant.initial_accepts +
                 got.stats.exact_similarity_checks == result.stats.exact_similarity_checks,
                 "V3-A incorrect number of bypassed predicates");
         if (mode == OrderedBounds::LargestPosting) {
             require(!variant.disjoint_accepts && !variant.disjoint_rejects &&
                     !variant.summary_bytes, "A1 used A2 summary");
         }
+        const auto& c = got.stats.adaptive_cache;
+        if (mode != OrderedBounds::Duplicate)
+            require(!variant.initial_accepts && !c.budget_accepts && !c.budget_rejects &&
+                    !c.budget_updates, "unexpected duplicate budget");
+        if (mode == OrderedBounds::LargestPosting || mode == OrderedBounds::Disjoint)
+            require(!c.shared_entries_saved && !variant.endpoint_accepts &&
+                    !variant.containment_accepts, "A4 used in control");
+        require(c.budget_accepts <= c.witness_bound_accepts &&
+                c.budget_rejects <= c.witness_bound_rejects &&
+                c.budget_accepts + c.budget_rejects <= c.budget_updates,
+                "A4 prefix accounting");
     }
     return stats;
 }
@@ -192,6 +205,54 @@ void verify_ordered_overflow(const std::filesystem::path& root) {
         require(border ? stats.border_rechecks > 0 : stats.connect_rechecks > 0,
                 "V2 spill replay in wrong phase");
     }
+}
+
+void verify_a4_prefix(const std::filesystem::path& root) {
+    // Exercise the local rules even when the ordered scheduler would decide
+    // these pairs before the prefix. Enable memoization and force prefix checks.
+    using Tables = std::vector<std::vector<VertexId>>;
+    auto trial = [&](const char* name, unsigned n, const Tables& tables,
+                     unsigned threshold, unsigned slack, unsigned allowance,
+                     bool accept, bool reject) {
+        const auto dir = root/name;
+        std::filesystem::create_directories(dir/"edge");
+        std::size_t edges = 0;
+        for (const auto& row : tables) edges += row.size();
+        {
+            std::ofstream schema(dir/"base.txt"), relation(dir/"edge/0.txt");
+            schema << "2\nA " << n << "\nB " << tables.size() << "\n1\n0 1 " << edges << '\n';
+            relation << "0 1 " << edges << '\n';
+            for (std::size_t w=0; w<tables.size(); ++w)
+                for (auto v : tables[w]) relation << v << ' ' << w << '\n';
+        }
+        const auto graph = HinGraph::load(dir);
+        const auto path = parse_meta_path(graph,"A-B-A");
+        const auto factor = FactorIndex::build(graph,path);
+        const auto rows = oracle_neighborhoods(graph,path);
+        const auto c = common(rows[0],rows[1]);
+        std::vector<VertexId> tags(tables.size(),n);
+        for (auto w : factor.witnesses(0)) tags[w] = 0;
+        ExactNeighborhoodCache cache(factor,4096,true,false,false,true,false,false,false,false,true);
+        cache.activate(0);
+        const QualificationEvidence proof{tags,0,true,slack,allowance};
+        require(cache.check_qualified(1,threshold,proof)==(c>=threshold), "A4 incorrect bound");
+        require(cache.stats().shared_entries_saved==tables[0].size() &&
+                cache.stats().budget_accepts==accept && cache.stats().budget_rejects==reject,
+                "A4 missing branch coverage");
+        cache.activate(1);
+        require(cache.check(0,threshold)==(c>=threshold) && cache.stats().pair_bound_hits==1,
+                "A4 reversed memo not reused");
+        require(cache.check(0,c) && !cache.check(0,c+1), "A4 reversed bound invalid at equality");
+        const auto eps = SimilarityThreshold::parse("0.6");
+        verify_ordered(factor,eps,5,0,rows,oracle_clustering(rows,eps,5));
+    };
+    trial("reject",16,{{0,1,2,3},{1,4,5,6},{1,7,8,9},{0,10,11,12,13,14,15}},
+          6,0,6,false,true);
+    trial("accept",12,{{0,1,2,3},{1,4,5,6},{1,7,8,9},{0,4,5,7,8,10,11}},
+          8,0,6,true,false);
+    trial("equality",8,{{0,1},{1,2,3,4},{1,2,3,5},{0,4},{0,5},{0,6,7}},
+          4,2,6,false,false);
+    std::cout << "a4_prefix_verified=1\n";
 }
 
 void verify_witness_prefix(const std::filesystem::path& dir) {
@@ -237,6 +298,16 @@ void verify_witness_prefix(const std::filesystem::path& dir) {
     check(0,1,2);
     require(cache.stats().witness_entries_read==294,
             "returning to a previous active vertex reused stale counts");
+    ExactNeighborhoodCache a4(factor,0,true,true,false,true,false,false,false,false,true);
+    const std::vector<VertexId> tags{1,0,0};
+    const QualificationEvidence proof{tags,0,true,0,128};
+    a4.activate(0);
+    require(!a4.check_qualified(1,100,proof) && !a4.check_qualified(1,99,proof) &&
+            a4.stats().witness_entries_read==64 && !a4.stats().budget_updates,
+            "A4 incomplete prefix entered aggregate");
+    require(a4.check_qualified(1,2,proof) && a4.stats().witness_entries_read==129 &&
+            a4.stats().witness_prefix_resumes==2 && a4.stats().budget_updates==1,
+            "A4 resumed prefix counted twice");
 }
 
 void verify_witness_reuse(const std::filesystem::path& dir) {
@@ -329,6 +400,7 @@ int main(int argc, char** argv) {
     try {
         if (argc != 2) throw std::invalid_argument("Usage: verify_adaptive_fli <fixture-output-directory>");
         verify_ordered_overflow(std::filesystem::path(argv[1])/"ordered");
+        verify_a4_prefix(std::filesystem::path(argv[1])/"a4");
         std::uint64_t ordered_cases=0;
         verify_witness_prefix(std::filesystem::path(argv[1])/"witness-prefix");
         verify_witness_reuse(std::filesystem::path(argv[1])/"witness-reuse");
@@ -562,7 +634,10 @@ int main(int argc, char** argv) {
         std::cout << "ordered_v3a1_cases=" << ordered_cases
                   << "\nordered_v3a2_cases=" << ordered_cases
                   << "\nordered_v3a_spill_cases=4\n";
-        cluster_cases += 2*ordered_cases;
+        std::cout << "ordered_v3a4s_cases=" << ordered_cases
+                  << "\nordered_v3a4d_cases=" << ordered_cases
+                  << "\nordered_v3a4_spill_cases=4\n";
+        cluster_cases += 4*ordered_cases;
         require(lean_sparse_clears>0 && lean_full_writes>0, "lean activation branch coverage");
         std::cout << "lean_cases=" << lean_cases << "\nlean_sparse_clears=" << lean_sparse_clears
                   << "\nlean_full_writes=" << lean_full_writes << '\n';
