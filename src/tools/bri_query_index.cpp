@@ -3,6 +3,9 @@
 #include "scan/PscanOnFli.h"
 #ifdef HINSCAN_ORDERED_BOUNDS
 #include "scan/OrderedScan.h"
+#ifndef HINSCAN_ORDERED_MASK
+#define HINSCAN_ORDERED_MASK Off
+#endif
 #endif
 #include "scan/QueryProfile.h"
 #include <chrono>
@@ -59,7 +62,8 @@ int main(int argc, char** argv) {
         hinscan::OrderedStats ordered;
         const auto result = hinscan::run_ordered_scan(factor, threshold, mu,
             HINSCAN_CACHE_MIB * 1024ULL * 1024, ordered, {},
-            hinscan::OrderedBounds::HINSCAN_ORDERED_BOUNDS);
+            hinscan::OrderedBounds::HINSCAN_ORDERED_BOUNDS,
+            hinscan::MaskMode::HINSCAN_ORDERED_MASK);
 #else
         const auto result = hinscan::run_pscan_on_fli(factor, threshold, pscan_mu,
             HINSCAN_CACHE_MIB * 1024ULL * 1024, nullptr, nullptr, true,
@@ -74,6 +78,25 @@ int main(int argc, char** argv) {
         const auto& q = result.stats;
 #ifdef HINSCAN_ORDERED_BOUNDS
         std::cout << "algorithm=" << HINSCAN_ORDERED_NAME << '\n'
+                  << "mask_build_ms=" << ordered.mask.build_ms << '\n'
+                  << "mask_rows0=" << ordered.mask.rows0 << '\n'
+                  << "mask_rows64=" << ordered.mask.rows64 << '\n'
+                  << "mask_rows256=" << ordered.mask.rows256 << '\n'
+                  << "mask_rows1024=" << ordered.mask.rows1024 << '\n'
+                  << "mask_data_bytes=" << ordered.mask.data_bytes << '\n'
+                  << "mask_meta_bytes=" << ordered.mask.meta_bytes << '\n'
+                  << "mask_partition_bytes=" << ordered.mask.partition_bytes << '\n'
+                  << "mask_build_entries=" << ordered.mask.build_entries << '\n'
+                  << "mask_build_words=" << ordered.mask.build_words << '\n'
+                  << "mask_partition_updates=" << ordered.mask.partition_updates << '\n'
+                  << "mask_tests=" << ordered.mask.tests << '\n'
+                  << "mask_skipped=" << ordered.mask.skipped << '\n'
+                  << "mask_mixed=" << ordered.mask.mixed << '\n'
+                  << "mask_read_words=" << ordered.mask.read_words << '\n'
+                  << "mask_rejects=" << ordered.mask.rejects << '\n'
+                  << "mask_qualify_rejects=" << ordered.mask.qualify_rejects << '\n'
+                  << "mask_connect_rejects=" << ordered.mask.connect_rejects << '\n'
+                  << "mask_border_rejects=" << ordered.mask.border_rejects << '\n'
                   << "posting_accepts=" << ordered.posting_accepts << '\n'
                   << "disjoint_accepts=" << ordered.disjoint_accepts << '\n'
                   << "disjoint_rejects=" << ordered.disjoint_rejects << '\n'

@@ -76,10 +76,14 @@ class OrderedRunnerTests(unittest.TestCase):
     def test_v3a4_archive(self):
         self.check_archive("v3a4", runner.A4_PROGRAMS)
 
+    @unittest.skipUnless(os.environ.get("V3A6_BIN_DIR"), "requires compiled A6 programs")
+    def test_v3a6_archive(self):
+        self.check_archive("v3a6", runner.A6_PROGRAMS)
+
     def check_archive(self, suite, programs):
         # Substitute only the Linux resource wrapper and the already completed build.
         binaries = Path(os.environ[{"v2":"ORDERED_BIN_DIR","v3a":"V3A_BIN_DIR",
-                                    "v3a4":"V3A4_BIN_DIR"}[suite]]).resolve()
+                                    "v3a4":"V3A4_BIN_DIR","v3a6":"V3A6_BIN_DIR"}[suite]]).resolve()
         def local_measure(prefix, command, limit):
             log = prefix.with_suffix(".log")
             execute(command, log)
@@ -120,8 +124,23 @@ class OrderedRunnerTests(unittest.TestCase):
                 with io.TextIOWrapper(archive.extractfile(paths["summary.tsv"])) as table:
                     rows = list(csv.DictReader(table,delimiter="\t"))
                 self.assertEqual([row["variant"] for row in rows],list(programs))
-                baseline = {"v2":"prefix","v3a":"v2","v3a4":"v3a2"}[suite]
+                baseline = {"v2":"prefix","v3a":"v2","v3a4":"v3a2","v3a6":"v3a4d"}[suite]
                 self.assertEqual(float(rows[list(programs).index(baseline)]["speedup_vs_"+baseline]),1)
+                if suite=="v3a6":
+                    self.assertEqual(len(rows),6)
+                    for key in ("mask_build_ms","mask_meta_bytes","mask_read_words",
+                                "prefix_reads_saved_vs_v3a4d","full_checks_saved_vs_v3a4d"):
+                        self.assertIn(key,rows[-1])
+                    fields = runner.COMMON+runner.ORDERED+runner.MERGE+runner.A4_FIELDS+runner.A6_FIELDS
+                    records = [dict(variant=r["variant"],**{k:(float if k.endswith("_ms") else int)(r[k])
+                                                             for k in fields}) for r in rows]
+                    for num,key in [(0,"mask_rows64"),(1,"mask_rejects"),(2,"mask_read_words"),
+                                    (3,"mask_rows1024"),(4,"mask_skipped"),(5,"initial_accepts"),
+                                    (5,"mask_mixed"),(5,"qualify_checks"),(4,"adaptive_full_checks")]:
+                        bad = [dict(r) for r in records]
+                        bad[num][key] += 1
+                        with self.assertRaises(ValueError,msg=key):
+                            runner.check_a6_counts(bad)
                 if suite=="v3a4":
                     for key in ("budget_updates","qualify_prefix_reads","adaptive_full_checks",
                                 "shared_entries_saved","initial_accepts","summary_bytes"):

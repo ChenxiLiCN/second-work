@@ -90,6 +90,7 @@ endif()
 add_library(pscan_on_fli_core
     src/scan/AnchorFilter.cpp
     src/scan/OrderedScan.cpp
+    src/scan/NeighborhoodMask.cpp
     src/scan/PscanOnFli.cpp
     src/scan/ExactNeighborhoodCache.cpp
     src/scan/RegionCompletion.cpp
@@ -166,6 +167,9 @@ set_target_properties(bri_query_core_witness_prefix PROPERTIES
 function(add_ordered_query variant bounds)
     set(target bri_query_ordered_${variant})
     add_executable(${target} src/tools/bri_query_index.cpp)
+    if(ARGC GREATER 2)
+        target_compile_definitions(${target} PRIVATE HINSCAN_ORDERED_MASK=${ARGV2})
+    endif()
     target_compile_definitions(${target} PRIVATE HINSCAN_BLOCK_MODE=9 HINSCAN_WITNESS_PREFIX=1
         HINSCAN_ORDERED_BOUNDS=${bounds} HINSCAN_ORDERED_NAME="ordered_${variant}")
     target_link_libraries(${target} PRIVATE pscan_on_fli_core)
@@ -176,6 +180,11 @@ add_ordered_query(v3a1 LargestPosting)
 add_ordered_query(v3a2 Disjoint)
 add_ordered_query(v3a4s Shared)
 add_ordered_query(v3a4d Duplicate)
+add_ordered_query(v3a5_64 Duplicate Fixed64)
+add_ordered_query(v3a5_256 Duplicate Fixed256)
+add_ordered_query(v3a5_1024 Duplicate Fixed1024)
+add_ordered_query(v3a6a Duplicate Adaptive)
+add_ordered_query(v3a6b Duplicate Partition)
 add_executable(bri_query_core_witness_reuse src/tools/bri_query_index.cpp)
 target_compile_definitions(bri_query_core_witness_reuse PRIVATE
     HINSCAN_BLOCK_MODE=9 HINSCAN_WITNESS_PREFIX=1 HINSCAN_WITNESS_REUSE=1)

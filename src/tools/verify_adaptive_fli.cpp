@@ -7,6 +7,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <numeric>
 #include <random>
 #include <set>
 #include <stdexcept>
@@ -140,8 +141,18 @@ OrderedStats verify_ordered(const FactorIndex& factor, const SimilarityThreshold
     require(stats.peak_saved <= n*std::min<std::uint64_t>(4,mu-1) &&
             result.stats.sparse_certificate_table_bytes == 0, "V2 record storage");
     require(mu > 5 || (!stats.spilled_rows && !repeated), "V2 overflow under four slots");
-    for (const auto mode : {OrderedBounds::LargestPosting, OrderedBounds::Disjoint,
-                            OrderedBounds::Shared, OrderedBounds::Duplicate}) {
+    std::uint64_t d_checks=0, d_qualify=0;
+    for (const auto config : {
+            std::make_pair(OrderedBounds::LargestPosting,MaskMode::Off),
+            std::make_pair(OrderedBounds::Disjoint,MaskMode::Off),
+            std::make_pair(OrderedBounds::Shared,MaskMode::Off),
+            std::make_pair(OrderedBounds::Duplicate,MaskMode::Off),
+            std::make_pair(OrderedBounds::Duplicate,MaskMode::Fixed64),
+            std::make_pair(OrderedBounds::Duplicate,MaskMode::Fixed256),
+            std::make_pair(OrderedBounds::Duplicate,MaskMode::Fixed1024),
+            std::make_pair(OrderedBounds::Duplicate,MaskMode::Adaptive),
+            std::make_pair(OrderedBounds::Duplicate,MaskMode::Partition)}) {
+        const auto [mode,mask] = config;
         std::size_t cursor = 0;
         auto replay = [&](VertexId i, VertexId j, OrderedPhase phase, bool similar) {
             require(cursor < sequence.size(), "V3-A extra decision");
@@ -151,15 +162,32 @@ OrderedStats verify_ordered(const FactorIndex& factor, const SimilarityThreshold
                     "V3-A decision or order differs from V2");
         };
         OrderedStats variant;
-        const auto got = run_ordered_scan(factor,eps,mu,budget,variant,replay,mode);
+        const auto got = run_ordered_scan(factor,eps,mu,budget,variant,replay,mode,mask);
         compare(got,expected);
         require(cursor == sequence.size(), "V3-A missing decision");
         require(variant.rechecks == stats.rechecks && variant.spilled_rows == stats.spilled_rows &&
                 variant.peak_saved == stats.peak_saved, "V3-A changed ordered records");
         require(variant.posting_accepts + variant.disjoint_accepts + variant.disjoint_rejects +
                 variant.endpoint_accepts + variant.containment_accepts + variant.initial_accepts +
-                got.stats.exact_similarity_checks == result.stats.exact_similarity_checks,
+                variant.mask.rejects + got.stats.exact_similarity_checks == result.stats.exact_similarity_checks,
                 "V3-A incorrect number of bypassed predicates");
+        if (mode==OrderedBounds::Duplicate && mask==MaskMode::Off) {
+            d_checks = got.stats.exact_similarity_checks;
+            d_qualify = variant.qualify_predicates;
+        }
+        const auto& m = variant.mask;
+        if (mask!=MaskMode::Off && mu<=5 && n>=mu) {
+            require(m.tests + m.skipped == d_checks &&
+                    m.rejects + got.stats.exact_similarity_checks == d_checks &&
+                    m.qualify_rejects + variant.qualify_predicates == d_qualify,
+                    "A6 decision accounting");
+            require(m.rows0 + m.rows64 + m.rows256 + m.rows1024 == n &&
+                    m.data_bytes >= 8*m.rows64+32*m.rows256+128*m.rows1024,
+                    "A6 row storage");
+        } else {
+            require(!m.tests && !m.rejects && !m.data_bytes && !m.meta_bytes,
+                    "mask enabled in baseline or fallback");
+        }
         if (mode == OrderedBounds::LargestPosting) {
             require(!variant.disjoint_accepts && !variant.disjoint_rejects &&
                     !variant.summary_bytes, "A1 used A2 summary");
@@ -177,6 +205,87 @@ OrderedStats verify_ordered(const FactorIndex& factor, const SimilarityThreshold
                 "A4 prefix accounting");
     }
     return stats;
+}
+
+struct MaskAudit {
+    std::uint64_t pairs=0, mixed=0, skipped=0, tighter=0, repeats=0;
+};
+
+void verify_mask_bounds(const FactorIndex& factor, const std::vector<std::vector<VertexId>>& rows,
+                        const SimilarityThreshold& eps, MaskAudit& audit) {
+    std::vector<VertexId> order(rows.size());
+    std::iota(order.begin(),order.end(),0);
+    std::sort(order.begin(),order.end(),[&](auto i,auto j){return rows[i].size()<rows[j].size();});
+    const MaskMode modes[] = {MaskMode::Fixed64,MaskMode::Fixed256,MaskMode::Fixed1024,
+                              MaskMode::Adaptive,MaskMode::Partition};
+    NeighborhoodMask masks[5];
+    MaskStats stats[5];
+    for (unsigned k=0; k<5; ++k) masks[k].build(factor,eps,order,modes[k],stats[k]);
+    for (VertexId u=0; u<rows.size(); ++u) {
+        for (auto v : rows[u]) {
+            if (v<=u) continue;
+            const auto exact=common(rows[u],rows[v]);
+            const auto copies=common(factor.witnesses(u),factor.witnesses(v));
+            const auto a=rows[u].size(), b=rows[v].size();
+            require(copies>0,"adjacent pair has no shared witness");
+            std::uint64_t upper[5]{};
+            for (unsigned k=0; k<5; ++k) {
+                upper[k]=masks[k].upper(u,v,a,b,copies,stats[k]);
+                require(exact<=upper[k] && upper[k]<=std::min(a,b),"invalid mask upper");
+            }
+            require(upper[2]<=upper[1] && upper[1]<=upper[0],"nested widths not monotone");
+            const auto reversed=masks[4].upper(v,u,b,a,copies,stats[4]);
+            const auto single=masks[4].upper(v,u,b,a,1,stats[4]);
+            require(upper[4]==reversed && reversed<=single && single<=upper[3],
+                    "partition, orientation or shared correction is unsafe");
+            ++audit.pairs;
+            audit.tighter += upper[4]<upper[3];
+            audit.repeats += copies>1;
+        }
+    }
+    audit.mixed += stats[3].mixed;
+    audit.skipped += stats[3].skipped;
+}
+
+void verify_mask_widths(const std::filesystem::path& dir, MaskAudit& audit) {
+    std::filesystem::create_directories(dir/"edge");
+    std::vector<std::pair<unsigned,unsigned>> edges;
+    unsigned next=10,w=1;
+    const unsigned degrees[]={360,390,430,460,720,800,1600,1700,2000,2200};
+    for (unsigned i=0; i<10; ++i) {
+        edges.emplace_back(i,0);
+        for (unsigned left=degrees[i]-10; left;) {
+            const auto size=std::min(15U,left);
+            edges.emplace_back(i,w);
+            for (unsigned j=0; j<size+2; ++j) {
+                if (j<size) edges.emplace_back(next+j,w);
+                edges.emplace_back(next+j,w+1);
+            }
+            next+=size+2;
+            w+=2;
+            left-=size;
+        }
+    }
+    {
+        std::ofstream schema(dir/"base.txt"), relation(dir/"edge/0.txt");
+        schema << "2\nA " << next << "\nB " << w << "\n1\n0 1 " << edges.size() << '\n';
+        relation << "0 1 " << edges.size() << '\n';
+        for (const auto& e : edges) relation << e.first << ' ' << e.second << '\n';
+    }
+    const auto graph=HinGraph::load(dir);
+    const auto path=parse_meta_path(graph,"A-B-A");
+    const auto factor=FactorIndex::build(graph,path);
+    const auto expected=oracle_neighborhoods(graph,path);
+    const auto eps=SimilarityThreshold::parse("0.9");
+    verify_mask_bounds(factor,expected,eps,audit);
+    const auto truth=oracle_clustering(expected,eps,5);
+    for (auto mode : {MaskMode::Adaptive,MaskMode::Partition}) {
+        OrderedStats stats;
+        compare(run_ordered_scan(factor,eps,5,0,stats,{},OrderedBounds::Duplicate,mode),truth);
+        require(stats.mask.mixed && stats.mask.skipped && stats.mask.rejects &&
+                stats.mask.rows64 && stats.mask.rows256 && stats.mask.rows1024,
+                "inactive mixed-width or missing-mask path");
+    }
 }
 
 void verify_ordered_overflow(const std::filesystem::path& root) {
@@ -401,6 +510,8 @@ int main(int argc, char** argv) {
         if (argc != 2) throw std::invalid_argument("Usage: verify_adaptive_fli <fixture-output-directory>");
         verify_ordered_overflow(std::filesystem::path(argv[1])/"ordered");
         verify_a4_prefix(std::filesystem::path(argv[1])/"a4");
+        MaskAudit masks;
+        verify_mask_widths(std::filesystem::path(argv[1])/"a6",masks);
         std::uint64_t ordered_cases=0;
         verify_witness_prefix(std::filesystem::path(argv[1])/"witness-prefix");
         verify_witness_reuse(std::filesystem::path(argv[1])/"witness-reuse");
@@ -494,6 +605,7 @@ int main(int argc, char** argv) {
                 const auto relations = FactorIndex::build(graph,path,false);
                 require(relations.stats().degree_merge_entries_read==0, "relation view expanded degrees");
                 const auto expected = oracle_neighborhoods(graph,path);
+                verify_mask_bounds(prepared_factor,expected,SimilarityThreshold::parse("0.5"),masks);
                 for (VertexId v=0; v<n; ++v) {
                     require(factor.degree(v)==expected[v].size(), "degree builder mismatch");
                     require(factor.collect_closed_neighborhood(v)==expected[v], "factor neighborhood mismatch");
@@ -637,7 +749,14 @@ int main(int argc, char** argv) {
         std::cout << "ordered_v3a4s_cases=" << ordered_cases
                   << "\nordered_v3a4d_cases=" << ordered_cases
                   << "\nordered_v3a4_spill_cases=4\n";
-        cluster_cases += 4*ordered_cases;
+        require(masks.mixed && masks.skipped && masks.tighter && masks.repeats,
+                "missing mask upper-bound coverage");
+        std::cout << "mask_audit_pairs=" << masks.pairs << "\nmask_audit_mixed=" << masks.mixed
+                  << "\nmask_audit_skipped=" << masks.skipped << "\nmask_audit_tighter=" << masks.tighter
+                  << "\nmask_audit_repeats=" << masks.repeats << '\n';
+        std::cout << "ordered_v3a6_variants=5\nordered_v3a6_cases=" << 5*ordered_cases
+                  << "\nordered_v3a6_spill_cases=10\n";
+        cluster_cases += 9*ordered_cases;
         require(lean_sparse_clears>0 && lean_full_writes>0, "lean activation branch coverage");
         std::cout << "lean_cases=" << lean_cases << "\nlean_sparse_clears=" << lean_sparse_clears
                   << "\nlean_full_writes=" << lean_full_writes << '\n';

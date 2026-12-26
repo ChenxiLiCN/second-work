@@ -73,7 +73,7 @@ public:
           observer_(observer), order_(n_), rank_(n_), windows_(n_), rows_(n_),
           cache_(index, cache_bytes, true, true, false, true, false, false, false, false, true) {}
 
-    PscanOnFliResult run(OrderedBounds bounds) {
+    PscanOnFliResult run(OrderedBounds bounds, MaskMode mask) {
         const auto start = Clock::now();
         prepare_order();
         stats_.order_ms = elapsed(start);
@@ -81,6 +81,12 @@ public:
         seed();
         auto& metrics = result_.stats;
         metrics.block_discovery_ms = elapsed(seed_start);
+        if (mask!=MaskMode::Off && mu_<=5) {
+            if (bounds!=OrderedBounds::Duplicate)
+                throw std::invalid_argument("neighborhood masks require A4-D");
+            masks_.build(index_,eps_,order_,mask,stats_.mask);
+            use_masks_ = true;
+        }
 
         switch (bounds) {
             case OrderedBounds::None: qualify<OrderedBounds::None>(); break;
@@ -255,6 +261,19 @@ private:
                         need_predicate = false;
                     }
                 }
+            }
+        }
+        // Before activation so a rejected pair need not construct either row.
+        // Only qualification has merged every common posting.
+        if (need_predicate && use_masks_) {
+            auto& m = stats_.mask;
+            const Count copies = phase==OrderedPhase::Qualification ? evidence.tables : 1;
+            if (masks_.upper(u,v,a,b,copies,m)<required) {
+                ++m.rejects;
+                if (phase==OrderedPhase::Qualification) ++m.qualify_rejects;
+                else if (phase==OrderedPhase::Connection) ++m.connect_rejects;
+                else ++m.border_rejects;
+                similar = need_predicate = false;
             }
         }
         if (need_predicate) {
@@ -558,6 +577,8 @@ private:
     std::vector<Row> rows_;
     std::vector<std::size_t> offsets_, star_end_;
     ExactNeighborhoodCache cache_;
+    NeighborhoodMask masks_;
+    bool use_masks_ = false;
     Id active_ = none;
     PscanOnFliResult result_;
 };
@@ -565,7 +586,7 @@ private:
 
 PscanOnFliResult run_ordered_scan(const FactorIndex& index, const SimilarityThreshold& threshold,
                                   Count mu, Count cache_bytes, OrderedStats& stats,
-                                  const OrderedObserver& observe, OrderedBounds bounds) {
+                                  const OrderedObserver& observe, OrderedBounds bounds, MaskMode mask) {
     pscan_mu_from_hinscan(mu);
     if (!threshold.numerator || threshold.numerator > threshold.denominator)
         throw std::invalid_argument("V2 requires epsilon in (0,1]");
@@ -579,7 +600,7 @@ PscanOnFliResult run_ordered_scan(const FactorIndex& index, const SimilarityThre
         empty.stats.outlier_vertices = index.vertex_count();
         return empty;
     }
-    auto result = OrderedScan(index,threshold,mu,cache_bytes,stats,observe).run(bounds);
+    auto result = OrderedScan(index,threshold,mu,cache_bytes,stats,observe).run(bounds,mask);
     result.stats.candidate_vertices_emitted = stats.qualify_candidates +
         stats.connect_candidates + stats.border_candidates;
     return result;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "scan/PscanOnFli.h"
+#include "scan/NeighborhoodMask.h"
 #include <functional>
 
 namespace hinscan {
@@ -9,6 +10,7 @@ enum class OrderedPhase { Qualification, Connection, Border };
 enum class OrderedBounds { None, LargestPosting, Disjoint, Shared, Duplicate };
 
 struct OrderedStats {
+    MaskStats mask;
     std::uint64_t qualify_checks = 0, connect_checks = 0, border_checks = 0;
     std::uint64_t qualify_candidates = 0, connect_candidates = 0, border_candidates = 0;
     std::uint64_t incoming = 0, covered = 0, cut_skipped = 0, same_component = 0;
@@ -30,6 +32,7 @@ using OrderedObserver = std::function<void(VertexId, VertexId, OrderedPhase, boo
 PscanOnFliResult run_ordered_scan(const FactorIndex& index, const SimilarityThreshold& threshold,
                                   std::uint64_t mu, std::uint64_t cache_bytes,
                                   OrderedStats& stats, const OrderedObserver& observe = {},
-                                  OrderedBounds bounds = OrderedBounds::None);
+                                  OrderedBounds bounds = OrderedBounds::None,
+                                  MaskMode mask = MaskMode::Off);
 
 }  // namespace hinscan
