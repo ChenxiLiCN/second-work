@@ -82,7 +82,7 @@ public:
         auto& metrics = result_.stats;
         metrics.block_discovery_ms = elapsed(seed_start);
         if (mask!=MaskMode::Off && mu_<=5) {
-            if (bounds!=OrderedBounds::Duplicate)
+            if (bounds!=OrderedBounds::Duplicate && bounds!=OrderedBounds::EarlyCut)
                 throw std::invalid_argument("neighborhood masks require A4-D");
             masks_.build(index_,eps_,order_,mask,stats_.mask);
             use_masks_ = true;
@@ -94,6 +94,10 @@ public:
             case OrderedBounds::Disjoint: qualify<OrderedBounds::Disjoint>(); break;
             case OrderedBounds::Shared: qualify<OrderedBounds::Shared>(); break;
             case OrderedBounds::Duplicate: qualify<OrderedBounds::Duplicate>(); break;
+            case OrderedBounds::EarlyCut:
+                if (mu_<=5) qualify<OrderedBounds::Duplicate,true>();
+                else qualify<OrderedBounds::Duplicate>();
+                break;
             default: throw std::invalid_argument("invalid ordered bounds mode");
         }
         metrics.prune_ms = elapsed(start);
@@ -313,9 +317,25 @@ private:
         }
     }
 
+    // Incoming decisions already updated both endpoints. For a fixed source
+    // this predicate is identical on every copy of the same candidate, so
+    // no surviving pair loses any of its common-witness evidence.
+    void advance_incoming(Cursor& entry, Id source_rank, Id& furthest) {
+        while (entry.next!=entry.end) {
+            const Id v=*entry.next;
+            const Id r=rank_[v];
+            if (r>=source_rank) break;
+            ++stats_.early_probes;
+            if (rows_[v].cut<=source_rank) break;
+            ++stats_.early_skips;
+            furthest=std::max(furthest,Id(r+1));
+            ++entry.next;
+        }
+    }
+
     // The FLI lists original IDs in the same (closed degree, ID) order as rank_.
-    template<OrderedBounds bounds>
-    void start_row(Id u, std::vector<Cursor>& heap) {
+    template<OrderedBounds bounds,bool early>
+    void start_row(Id u, std::vector<Cursor>& heap, Id& furthest) {
         heap.clear();
         const auto range = windows_[u];
         const auto by_rank = [&](Id vertex, Id r) { return rank_[vertex] < r; };
@@ -325,14 +345,19 @@ private:
             const auto& list = index_.degree_ordered_posting(w);
             const auto first = std::lower_bound(list.begin(), list.end(), range.begin, by_rank);
             const auto last = std::lower_bound(first, list.end(), range.end, by_rank);
-            if (first != last)
-                heap.push_back({&*first, list.data()+(last-list.begin()), rank_[*first], w});
+            if (first != last) {
+                Cursor entry{&*first,list.data()+(last-list.begin()),0,w};
+                if constexpr (early) advance_incoming(entry,rank_[u],furthest);
+                if (entry.next==entry.end) continue;
+                entry.rank=rank_[*entry.next];
+                heap.push_back(entry);
+            }
         }
         std::make_heap(heap.begin(), heap.end());
     }
 
-    template<OrderedBounds bounds>
-    Id pop_candidate(Id u, std::vector<Cursor>& heap, Evidence& evidence) {
+    template<OrderedBounds bounds,bool early>
+    Id pop_candidate(Id u, std::vector<Cursor>& heap, Evidence& evidence, Id& furthest) {
         const auto r = heap.front().rank;
         do {
             std::pop_heap(heap.begin(), heap.end());
@@ -351,7 +376,9 @@ private:
             if constexpr (disjoint<bounds>)
                 evidence.shared += bucket_[entry.witness];
             ++result_.stats.degree_bucket_posting_entries_read;
-            if (++entry.next == entry.end) {
+            ++entry.next;
+            if constexpr (early) advance_incoming(entry,rank_[u],furthest);
+            if (entry.next == entry.end) {
                 heap.pop_back();
             } else {
                 entry.rank = rank_[*entry.next];
@@ -361,7 +388,7 @@ private:
         return order_[r];
     }
 
-    template<OrderedBounds bounds>
+    template<OrderedBounds bounds,bool early=false>
     void qualify() {
         if constexpr (disjoint<bounds>) prepare_disjoint<bounds>();
         const auto start = Clock::now();
@@ -378,18 +405,21 @@ private:
         for (Id u : order_) {
             auto& row = rows_[u];
             if (row.state != State::Pending) continue;
-            start_row<bounds>(u,heap);
+            Id furthest=0;
+            start_row<bounds,early>(u,heap,furthest);
             Count owned = 0;
             while (!heap.empty() && row.state == State::Pending) {
                 Evidence evidence;
-                const Id v = pop_candidate<bounds>(u,heap,evidence);
+                const Id v = pop_candidate<bounds,early>(u,heap,evidence,furthest);
                 if (u == v) continue;
                 ++stats_.qualify_candidates;
                 row.cut = rank_[v]+1;
-                if (rank_[u] < rows_[v].cut) {
-                    // Earlier owner already updated u, even if its buffer spilled.
-                    ++stats_.incoming;
-                    continue;
+                if constexpr (!early) {
+                    if (rank_[u] < rows_[v].cut) {
+                        // Earlier owner already updated u, even if its buffer spilled.
+                        ++stats_.incoming;
+                        continue;
+                    }
                 }
                 ++owned;
                 const bool similar = decide<bounds>(u,v,OrderedPhase::Qualification,evidence);
@@ -399,7 +429,12 @@ private:
             }
             if (row.spilled) stats_.spill_owned_pairs += owned;
             if (heap.empty()) {
-                row.exhausted = true;
+                // A cursor can look past the final decision. Credit a trailing
+                // run only if the unfiltered row would also have drained it.
+                if constexpr (early) {
+                    if (row.state==State::Pending) row.cut=std::max(row.cut,furthest);
+                    row.exhausted=furthest<=row.cut;
+                } else row.exhausted = true;
                 if (row.state == State::Pending) row.state = State::Noncore;
             }
         }

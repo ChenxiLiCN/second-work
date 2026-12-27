@@ -78,6 +78,8 @@ int main(int argc, char** argv) {
         const auto& q = result.stats;
 #ifdef HINSCAN_ORDERED_BOUNDS
         std::cout << "algorithm=" << HINSCAN_ORDERED_NAME << '\n'
+                  << "early_probes=" << ordered.early_probes << '\n'
+                  << "early_skips=" << ordered.early_skips << '\n'
                   << "mask_build_ms=" << ordered.mask.build_ms << '\n'
                   << "mask_rows0=" << ordered.mask.rows0 << '\n'
                   << "mask_rows64=" << ordered.mask.rows64 << '\n'

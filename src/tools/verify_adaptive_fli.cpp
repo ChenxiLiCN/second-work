@@ -142,6 +142,9 @@ OrderedStats verify_ordered(const FactorIndex& factor, const SimilarityThreshold
             result.stats.sparse_certificate_table_bytes == 0, "V2 record storage");
     require(mu > 5 || (!stats.spilled_rows && !repeated), "V2 overflow under four slots");
     std::uint64_t d_checks=0, d_qualify=0;
+    OrderedStats fixed;
+    ExactNeighborhoodCacheStats fixed_cache;
+    std::vector<std::size_t> fixed_requests;
     for (const auto config : {
             std::make_pair(OrderedBounds::LargestPosting,MaskMode::Off),
             std::make_pair(OrderedBounds::Disjoint,MaskMode::Off),
@@ -151,17 +154,21 @@ OrderedStats verify_ordered(const FactorIndex& factor, const SimilarityThreshold
             std::make_pair(OrderedBounds::Duplicate,MaskMode::Fixed256),
             std::make_pair(OrderedBounds::Duplicate,MaskMode::Fixed1024),
             std::make_pair(OrderedBounds::Duplicate,MaskMode::Adaptive),
-            std::make_pair(OrderedBounds::Duplicate,MaskMode::Partition)}) {
+            std::make_pair(OrderedBounds::Duplicate,MaskMode::Partition),
+            std::make_pair(OrderedBounds::EarlyCut,MaskMode::Fixed1024)}) {
         const auto [mode,mask] = config;
         std::size_t cursor = 0;
+        OrderedStats variant;
+        std::vector<std::size_t> requests;
         auto replay = [&](VertexId i, VertexId j, OrderedPhase phase, bool similar) {
             require(cursor < sequence.size(), "V3-A extra decision");
             const auto& expected_pair = sequence[cursor++];
+            if (phase==OrderedPhase::Qualification && variant.qualify_predicates>requests.size())
+                requests.push_back(cursor);
             require(expected_pair.left == i && expected_pair.right == j &&
                     expected_pair.phase == phase && expected_pair.similar == similar,
                     "V3-A decision or order differs from V2");
         };
-        OrderedStats variant;
         const auto got = run_ordered_scan(factor,eps,mu,budget,variant,replay,mode,mask);
         compare(got,expected);
         require(cursor == sequence.size(), "V3-A missing decision");
@@ -193,7 +200,26 @@ OrderedStats verify_ordered(const FactorIndex& factor, const SimilarityThreshold
                     !variant.summary_bytes, "A1 used A2 summary");
         }
         const auto& c = got.stats.adaptive_cache;
-        if (mode != OrderedBounds::Duplicate)
+        if (mode==OrderedBounds::Duplicate && mask==MaskMode::Fixed1024) {
+            fixed=variant;
+            fixed_cache=c;
+            fixed_requests=requests;
+        }
+        if (mode==OrderedBounds::EarlyCut) {
+            require(requests==fixed_requests && variant.mask.rejects==fixed.mask.rejects &&
+                    variant.cut_skipped==fixed.cut_skipped && variant.covered==fixed.covered &&
+                    variant.qualify_checks==fixed.qualify_checks && variant.saved==fixed.saved &&
+                    c.witness_entries_read==fixed_cache.witness_entries_read &&
+                    c.activation_calls==fixed_cache.activation_calls && c.misses==fixed_cache.misses &&
+                    c.hits==fixed_cache.hits && c.streaming_checks==fixed_cache.streaming_checks &&
+                    c.list_checks==fixed_cache.list_checks && c.bitmap_checks==fixed_cache.bitmap_checks,
+                    "A7 early cut changed cache path or decision sequence");
+            if (mu<=5) {
+                require(variant.incoming==0 && variant.qualify_candidates+fixed.incoming==fixed.qualify_candidates &&
+                        variant.early_skips>=fixed.incoming,"invalid pre-heap filtering");
+            } else require(!variant.early_skips,"unexpected A7 spill handling");
+        }
+        if (mode != OrderedBounds::Duplicate && mode!=OrderedBounds::EarlyCut)
             require(!variant.initial_accepts && !c.budget_accepts && !c.budget_rejects &&
                     !c.budget_updates, "unexpected duplicate budget");
         if (mode == OrderedBounds::LargestPosting || mode == OrderedBounds::Disjoint)
@@ -756,7 +782,8 @@ int main(int argc, char** argv) {
                   << "\nmask_audit_repeats=" << masks.repeats << '\n';
         std::cout << "ordered_v3a6_variants=5\nordered_v3a6_cases=" << 5*ordered_cases
                   << "\nordered_v3a6_spill_cases=10\n";
-        cluster_cases += 9*ordered_cases;
+        std::cout << "ordered_v3a7cut_cases=" << ordered_cases << "\nordered_v3a7cut_spill_cases=2\n";
+        cluster_cases += 10*ordered_cases;
         require(lean_sparse_clears>0 && lean_full_writes>0, "lean activation branch coverage");
         std::cout << "lean_cases=" << lean_cases << "\nlean_sparse_clears=" << lean_sparse_clears
                   << "\nlean_full_writes=" << lean_full_writes << '\n';

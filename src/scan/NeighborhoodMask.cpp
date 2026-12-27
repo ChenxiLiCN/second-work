@@ -34,6 +34,15 @@ void set_bit(Word* dest, unsigned words, unsigned code) {
 }
 } // namespace
 
+unsigned NeighborhoodMask::posting_occupancy(const std::vector<VertexId>& posting) {
+    if (posting.empty()) return 0;
+    Word temp[16]{};
+    for (const auto v : posting) set_bit(temp,16,bucket(v));
+    unsigned total=0;
+    for (const auto word : temp) total+=count(word);
+    return total;
+}
+
 unsigned NeighborhoodMask::width(Word d, const SimilarityThreshold& eps) {
     if (d<=2) return 0;
     auto t = eps.required_common_neighbors(d,d);

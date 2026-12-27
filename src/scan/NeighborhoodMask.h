@@ -25,6 +25,11 @@ public:
     std::uint64_t upper(VertexId u, VertexId v, std::uint64_t du, std::uint64_t dv,
                         std::uint64_t shared, MaskStats& stats) const;
     static unsigned width(std::uint64_t degree, const SimilarityThreshold&);
+    static unsigned posting_occupancy(const std::vector<VertexId>& posting);
+    // Read-only view for the A7 opportunity audit, valid until this mask is destroyed.
+    const std::uint64_t* fixed1024_words(VertexId v) const {
+        return fixed_==16 ? words_.data()+start(v) : nullptr;
+    }
 
 private:
     struct Partition {
