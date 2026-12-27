@@ -90,6 +90,7 @@ endif()
 add_library(pscan_on_fli_core
     src/scan/AnchorFilter.cpp
     src/scan/OrderedScan.cpp
+    src/scan/OwnerSelection.cpp
     src/scan/NeighborhoodMask.cpp
     src/scan/PscanOnFli.cpp
     src/scan/ExactNeighborhoodCache.cpp
@@ -183,6 +184,7 @@ add_ordered_query(v3a4d Duplicate)
 add_ordered_query(v3a5_64 Duplicate Fixed64)
 add_ordered_query(v3a5_256 Duplicate Fixed256)
 add_ordered_query(v3a5_1024 Duplicate Fixed1024)
+add_ordered_query(v3slim Slim Fixed1024)
 add_ordered_query(v3a6a Duplicate Adaptive)
 add_ordered_query(v3a6b Duplicate Partition)
 add_ordered_query(v3a7cut EarlyCut Fixed1024)

@@ -3,6 +3,7 @@
 
 #include <chrono>
 #include <limits>
+#include <random>
 #include <stdexcept>
 
 namespace hinscan {
@@ -90,7 +91,7 @@ public:
         if (arm_==Ablation::NoMask || arm_==Ablation::NoBudgetMask || arm_==Ablation::NoOwnerMask)
             mask=MaskMode::Off;
         if (mask!=MaskMode::Off && mu_<=5) {
-            if (bounds!=OrderedBounds::Duplicate && bounds!=OrderedBounds::EarlyCut)
+            if (bounds!=OrderedBounds::Duplicate && bounds!=OrderedBounds::EarlyCut && bounds!=OrderedBounds::Slim)
                 throw std::invalid_argument("neighborhood masks require A4-D");
             masks_.build(index_,eps_,order_,mask,stats_.mask);
             use_masks_ = true;
@@ -102,6 +103,14 @@ public:
             case OrderedBounds::Disjoint: qualify<OrderedBounds::Disjoint>(); break;
             case OrderedBounds::Shared: qualify<OrderedBounds::Shared>(); break;
             case OrderedBounds::Duplicate: qualify_duplicate(); break;
+            case OrderedBounds::Slim:
+                if (!use_masks_ || select_owner_bounds()) {
+                    stats_.pilot.enabled=true;
+                    qualify<OrderedBounds::Duplicate,false,Ablation::NoEndpoint>();
+                } else {
+                    qualify<OrderedBounds::Duplicate,false,Ablation::NoOwner>();
+                }
+                break;
             case OrderedBounds::EarlyCut:
                 if (mu_<=5) qualify<OrderedBounds::Duplicate,true>();
                 else qualify<OrderedBounds::Duplicate>();
@@ -142,6 +151,67 @@ public:
     }
 
 private:
+    bool select_owner_bounds() {
+        const auto start=Clock::now();
+        auto& probe=stats_.pilot;
+        bool use=false;
+        {
+            OwnerSelection pilot(index_,masks_,probe);
+            const auto pending=std::count_if(rows_.begin(),rows_.end(),
+                [](const Row& row){ return row.state==State::Pending; });
+            const Count samples=std::min<Count>(pending,OwnerSelection::sample_size);
+            std::mt19937_64 random(20261227);
+            std::vector<Id> sources;
+            sources.reserve(samples);
+            // Midpoint of each stratum of still-pending sources in degree order.
+            Count pos=0;
+            for (auto u:order_) {
+                if (sources.size()==samples) break;
+                if (rows_[u].state!=State::Pending) continue;
+                if (pos++==(2*sources.size()+1)*Count(pending)/(2*samples)) sources.push_back(u);
+            }
+            probe.sources=sources.size();
+            // Draw all partners before computing expensive local buckets.
+            // A small number of large rows must not consume the entire pilot
+            // before high-degree strata have a chance to be sampled.
+            for (auto k=sources.size(); k>1; --k)
+                std::swap(sources[k-1],sources[random()%k]);
+            std::vector<std::pair<Id,Id>> pairs;
+            pairs.reserve(samples);
+            std::vector<Cursor> heap;
+            for (auto u:sources) {
+                const auto degree=index_.witnesses(u).size();
+                if (degree>probe.limit/2-probe.work) continue;
+                probe.work+=degree;
+                Id unused_cut=0;
+                start_row<OrderedBounds::None,false,Ablation::Full>(u,heap,unused_cut);
+                Count copies=0;
+                for (const auto& c:heap) copies+=Count(c.end-c.next)-1;
+                if (!copies) continue;
+                // Sample a compatible non-self posting occurrence. Multiplicity
+                // affects this plan choice only, never a vote or a cluster.
+                Count ticket=random()%copies;
+                for (const auto& c:heap) {
+                    const Count count=Count(c.end-c.next)-1;
+                    if (ticket>=count) { ticket-=count; continue; }
+                    const auto v=c.next[ticket+(rank_[c.next[ticket]]>=rank_[u])];
+                    pairs.emplace_back(u,v);
+                    break;
+                }
+            }
+            for (const auto& [u,v]:pairs) {
+                const auto a=index_.degree(u), b=index_.degree(v);
+                auto t=eps_.required_common_neighbors(a,b);
+                while (!enough(eps_,t,a,b)) ++t;
+                while (t && enough(eps_,t-1,a,b)) --t;
+                pilot.inspect(u,v,t);
+            }
+            use=pilot.enable();
+        }
+        probe.ms=elapsed(start);
+        return use;
+    }
+
     void qualify_duplicate() {
         // Select the inner loop once per query. Do not test ablation flags
         // on each posting or keep arrays for disabled proof families.

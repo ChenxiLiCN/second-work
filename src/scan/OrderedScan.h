@@ -2,6 +2,7 @@
 
 #include "scan/PscanOnFli.h"
 #include "scan/NeighborhoodMask.h"
+#include "scan/OwnerSelection.h"
 #include <functional>
 #include <string_view>
 #include <utility>
@@ -9,7 +10,7 @@
 namespace hinscan {
 
 enum class OrderedPhase { Qualification, Connection, Border };
-enum class OrderedBounds { None, LargestPosting, Disjoint, Shared, Duplicate, EarlyCut };
+enum class OrderedBounds { None, LargestPosting, Disjoint, Shared, Duplicate, EarlyCut, Slim };
 
 // Only the component experiment selects a non-default arm. All use the
 // A5-1024 schedule at public mu=5, except the named scheduler controls.
@@ -31,6 +32,7 @@ inline constexpr std::array<std::pair<std::string_view,Ablation>,16> ordered_abl
 
 struct OrderedStats {
     MaskStats mask;
+    PilotStats pilot;
     std::uint64_t early_probes = 0, early_skips = 0;
     std::uint64_t qualify_checks = 0, connect_checks = 0, border_checks = 0;
     std::uint64_t qualify_candidates = 0, connect_candidates = 0, border_candidates = 0;

@@ -15,6 +15,7 @@
 using namespace hinscan;
 namespace {
 std::uint64_t component_runs=0;
+std::uint64_t slim_runs=0;
 void require(bool condition, const char* reason) {
     if (!condition) throw std::runtime_error(reason);
 }
@@ -232,6 +233,22 @@ OrderedStats verify_ordered(const FactorIndex& factor, const SimilarityThreshold
                 "A4 prefix accounting");
     }
     if (mu==5 && n>=mu) {
+        OrderedStats slim;
+        std::size_t slim_pos=0;
+        auto slim_trace = [&](VertexId i,VertexId j,OrderedPhase phase,bool yes) {
+            require(slim_pos<sequence.size(),"extra slim pair");
+            const auto& d=sequence[slim_pos++];
+            require(d.left==i && d.right==j && d.phase==phase && d.similar==yes,
+                    "slim changed decision order or outcome");
+        };
+        const auto chosen=run_ordered_scan(factor,eps,mu,budget,slim,slim_trace,
+                                            OrderedBounds::Slim,MaskMode::Fixed1024);
+        compare(chosen,expected);
+        require(slim_pos==sequence.size() && !slim.endpoint_accepts &&
+                slim.pilot.queries<=slim.pilot.sources &&
+                slim.pilot.work<=slim.pilot.limit && slim.pilot.sources<=128,
+                "slim selector accounting");
+        ++slim_runs;
         for (const auto& entry : ordered_ablations) {
             const auto arm=entry.second;
             const bool schedule=arm==Ablation::NoSeed || arm==Ablation::NoStar || arm==Ablation::NoReuse;
@@ -253,6 +270,18 @@ OrderedStats verify_ordered(const FactorIndex& factor, const SimilarityThreshold
             const auto alt=run_ordered_scan(factor,eps,mu,budget,ab,audit,
                                             OrderedBounds::Duplicate,MaskMode::Fixed1024,arm);
             compare(alt,expected);
+            if (arm==(slim.pilot.enabled ? Ablation::NoEndpoint : Ablation::NoOwner)) {
+                const auto& c=chosen.stats.adaptive_cache;
+                const auto& ref=alt.stats.adaptive_cache;
+                require(slim.summary_bytes==ab.summary_bytes && slim.mask.tests==ab.mask.tests &&
+                        slim.mask.rejects==ab.mask.rejects && slim.qualify_predicates==ab.qualify_predicates &&
+                        slim.disjoint_accepts==ab.disjoint_accepts && slim.disjoint_rejects==ab.disjoint_rejects &&
+                        chosen.stats.exact_similarity_checks==alt.stats.exact_similarity_checks &&
+                        c.witness_entries_read==ref.witness_entries_read && c.hits==ref.hits &&
+                        c.misses==ref.misses && c.streaming_checks==ref.streaming_checks &&
+                        c.list_checks==ref.list_checks && c.bitmap_checks==ref.bitmap_checks,
+                        "pilot polluted selected execution path");
+            }
             require(schedule || pos==sequence.size(),"missing ablation pair");
             if (arm==Ablation::NoEndpoint || arm==Ablation::Lean)
                 require(!ab.endpoint_accepts && ab.summary_bytes+sizeof(VertexId)*n==fixed.summary_bytes,
@@ -824,6 +853,7 @@ int main(int argc, char** argv) {
         std::cout << "ordered_v3a6_variants=5\nordered_v3a6_cases=" << 5*ordered_cases
                   << "\nordered_v3a6_spill_cases=10\n";
         std::cout << "ordered_v3a7cut_cases=" << ordered_cases << "\nordered_v3a7cut_spill_cases=2\n";
+        std::cout << "slim_runs=" << slim_runs << '\n';
         std::cout << "component_runs=" << component_runs
                   << "\ncomponent_variants=" << ordered_ablations.size() << '\n';
         cluster_cases += 10*ordered_cases + component_runs;

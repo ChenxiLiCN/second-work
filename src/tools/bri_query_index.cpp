@@ -104,6 +104,17 @@ int main(int argc, char** argv) {
 #endif
 #ifdef HINSCAN_ORDERED_BOUNDS
         std::cout << "algorithm=" << HINSCAN_ORDERED_NAME << '\n'
+                  << "pilot_owner_selected=" << ordered.pilot.enabled << '\n'
+                  << "pilot_sources=" << ordered.pilot.sources << '\n'
+                  << "pilot_queries=" << ordered.pilot.queries << '\n'
+                  << "pilot_viable=" << ordered.pilot.viable << '\n'
+                  << "pilot_accepts=" << ordered.pilot.accepts << '\n'
+                  << "pilot_rejects=" << ordered.pilot.rejects << '\n'
+                  << "pilot_work=" << ordered.pilot.work << '\n'
+                  << "pilot_limit=" << ordered.pilot.limit << '\n'
+                  << "pilot_incomplete=" << ordered.pilot.incomplete << '\n'
+                  << "pilot_buckets=" << ordered.pilot.buckets << '\n'
+                  << "pilot_ms=" << ordered.pilot.ms << '\n'
                   << "early_probes=" << ordered.early_probes << '\n'
                   << "early_skips=" << ordered.early_skips << '\n'
                   << "mask_build_ms=" << ordered.mask.build_ms << '\n'
