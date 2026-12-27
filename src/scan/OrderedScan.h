@@ -3,11 +3,31 @@
 #include "scan/PscanOnFli.h"
 #include "scan/NeighborhoodMask.h"
 #include <functional>
+#include <string_view>
+#include <utility>
 
 namespace hinscan {
 
 enum class OrderedPhase { Qualification, Connection, Border };
 enum class OrderedBounds { None, LargestPosting, Disjoint, Shared, Duplicate, EarlyCut };
+
+// Only the component experiment selects a non-default arm. All use the
+// A5-1024 schedule at public mu=5, except the named scheduler controls.
+enum class Ablation {
+    Full, NoEndpoint, NoContainment, Lean, NoOwnerUpper, NoOwner, NoLargest,
+    NoBudget, NoBudgetShared, NoMask, NoBudgetMask, NoOwnerMask, NoSeed,
+    NoStar, NoReuse, ForcePrefix
+};
+inline constexpr std::array<std::pair<std::string_view,Ablation>,16> ordered_ablations{{
+    {"full",Ablation::Full}, {"no_endpoint",Ablation::NoEndpoint},
+    {"no_containment",Ablation::NoContainment}, {"lean",Ablation::Lean},
+    {"no_owner_upper",Ablation::NoOwnerUpper}, {"no_owner",Ablation::NoOwner},
+    {"no_largest",Ablation::NoLargest}, {"no_budget",Ablation::NoBudget},
+    {"no_budget_shared",Ablation::NoBudgetShared}, {"no_mask",Ablation::NoMask},
+    {"no_budget_mask",Ablation::NoBudgetMask}, {"no_owner_mask",Ablation::NoOwnerMask},
+    {"no_seed",Ablation::NoSeed}, {"no_star",Ablation::NoStar},
+    {"no_reuse",Ablation::NoReuse}, {"force_prefix",Ablation::ForcePrefix}
+}};
 
 struct OrderedStats {
     MaskStats mask;
@@ -34,6 +54,7 @@ PscanOnFliResult run_ordered_scan(const FactorIndex& index, const SimilarityThre
                                   std::uint64_t mu, std::uint64_t cache_bytes,
                                   OrderedStats& stats, const OrderedObserver& observe = {},
                                   OrderedBounds bounds = OrderedBounds::None,
-                                  MaskMode mask = MaskMode::Off);
+                                  MaskMode mask = MaskMode::Off,
+                                  Ablation arm = Ablation::Full);
 
 }  // namespace hinscan

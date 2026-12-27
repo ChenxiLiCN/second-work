@@ -14,6 +14,7 @@
 
 using namespace hinscan;
 namespace {
+std::uint64_t component_runs=0;
 void require(bool condition, const char* reason) {
     if (!condition) throw std::runtime_error(reason);
 }
@@ -229,6 +230,46 @@ OrderedStats verify_ordered(const FactorIndex& factor, const SimilarityThreshold
                 c.budget_rejects <= c.witness_bound_rejects &&
                 c.budget_accepts + c.budget_rejects <= c.budget_updates,
                 "A4 prefix accounting");
+    }
+    if (mu==5 && n>=mu) {
+        for (const auto& entry : ordered_ablations) {
+            const auto arm=entry.second;
+            const bool schedule=arm==Ablation::NoSeed || arm==Ablation::NoStar || arm==Ablation::NoReuse;
+            std::size_t pos=0;
+            auto audit = [&](VertexId i,VertexId j,OrderedPhase phase,bool yes) {
+                if (schedule) {
+                    const auto hits=common(rows[i],rows[j]);
+                    require(i!=j && std::binary_search(rows[i].begin(),rows[i].end(),j) &&
+                            eps.certifies_common(hits,rows[i].size(),rows[j].size())==yes,
+                            "incorrect point decision in scheduler ablation");
+                } else {
+                    require(pos<sequence.size(),"extra ablation pair");
+                    const auto& d=sequence[pos++];
+                    require(d.left==i && d.right==j && d.phase==phase && d.similar==yes,
+                            "component changed ordered trace");
+                }
+            };
+            OrderedStats ab;
+            const auto alt=run_ordered_scan(factor,eps,mu,budget,ab,audit,
+                                            OrderedBounds::Duplicate,MaskMode::Fixed1024,arm);
+            compare(alt,expected);
+            require(schedule || pos==sequence.size(),"missing ablation pair");
+            if (arm==Ablation::NoEndpoint || arm==Ablation::Lean)
+                require(!ab.endpoint_accepts && ab.summary_bytes+sizeof(VertexId)*n==fixed.summary_bytes,
+                        "retained endpoint array");
+            if (arm==Ablation::NoReuse)
+                require(!ab.saved && !ab.covered && !ab.positive_bytes,"qualification reuse still enabled");
+            if (arm==Ablation::NoBudget || arm==Ablation::NoBudgetShared)
+                require(!ab.initial_accepts && !alt.stats.adaptive_cache.budget_updates &&
+                        ab.mask.rejects==fixed.mask.rejects,"budget switch changed mask rejection");
+            if (arm==Ablation::NoBudgetShared)
+                require(!alt.stats.adaptive_cache.shared_entries_saved,"shared shortcut still enabled");
+            if (arm==Ablation::NoSeed)
+                require(!alt.stats.block_core_vertices,"seed shortcut still enabled");
+            if (arm==Ablation::NoStar)
+                require(!alt.stats.block_prefix_entries_skipped,"star shortcut still enabled");
+            ++component_runs;
+        }
     }
     return stats;
 }
@@ -783,7 +824,9 @@ int main(int argc, char** argv) {
         std::cout << "ordered_v3a6_variants=5\nordered_v3a6_cases=" << 5*ordered_cases
                   << "\nordered_v3a6_spill_cases=10\n";
         std::cout << "ordered_v3a7cut_cases=" << ordered_cases << "\nordered_v3a7cut_spill_cases=2\n";
-        cluster_cases += 10*ordered_cases;
+        std::cout << "component_runs=" << component_runs
+                  << "\ncomponent_variants=" << ordered_ablations.size() << '\n';
+        cluster_cases += 10*ordered_cases + component_runs;
         require(lean_sparse_clears>0 && lean_full_writes>0, "lean activation branch coverage");
         std::cout << "lean_cases=" << lean_cases << "\nlean_sparse_clears=" << lean_sparse_clears
                   << "\nlean_full_writes=" << lean_full_writes << '\n';

@@ -31,11 +31,19 @@
 // Always a first-path query: no FLI, class index, similarity file, or query
 // result is read or persisted. Only the schema-independent BRI is persistent.
 int main(int argc, char** argv) {
+#ifdef HINSCAN_A5_COMPONENTS
+    if (argc != 7) {
+        std::cerr << "Usage: " << argv[0]
+                  << " <base.bri> <meta-path> <epsilon> 5 <output-directory> <arm>\n";
+        return 2;
+    }
+#else
     if (argc != 6) {
         std::cerr << "Usage: " << argv[0]
                   << " <base.bri> <meta-path> <epsilon> <mu> <output-directory>\n";
         return 2;
     }
+#endif
     try {
         using Clock = std::chrono::steady_clock;
         auto ms = [](auto duration) { return std::chrono::duration<double, std::milli>(duration).count(); };
@@ -47,6 +55,21 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("mu must be a positive integer");
         const auto mu = std::stoull(mu_text);
         const auto pscan_mu = hinscan::pscan_mu_from_hinscan(mu);
+#ifdef HINSCAN_ORDERED_BOUNDS
+        auto arm=hinscan::Ablation::Full;
+#ifdef HINSCAN_A5_COMPONENTS
+        if (mu!=5) throw std::invalid_argument("A5 ablation requires mu=5");
+        bool found=false;
+        for (const auto& config : hinscan::ordered_ablations) {
+            if (config.first==argv[6]) {
+                arm=config.second;
+                found=true;
+                break;
+            }
+        }
+        if (!found) throw std::invalid_argument("unknown A5 ablation arm");
+#endif
+#endif
         const auto graph = hinscan::HinGraph::load_binary(argv[1]);
         const auto path = hinscan::parse_meta_path(graph, argv[2]);
 #ifdef HINSCAN_ORDERED_BOUNDS
@@ -63,7 +86,7 @@ int main(int argc, char** argv) {
         const auto result = hinscan::run_ordered_scan(factor, threshold, mu,
             HINSCAN_CACHE_MIB * 1024ULL * 1024, ordered, {},
             hinscan::OrderedBounds::HINSCAN_ORDERED_BOUNDS,
-            hinscan::MaskMode::HINSCAN_ORDERED_MASK);
+            hinscan::MaskMode::HINSCAN_ORDERED_MASK,arm);
 #else
         const auto result = hinscan::run_pscan_on_fli(factor, threshold, pscan_mu,
             HINSCAN_CACHE_MIB * 1024ULL * 1024, nullptr, nullptr, true,
@@ -76,6 +99,9 @@ int main(int argc, char** argv) {
         const auto saved = Clock::now();
         const auto& f = factor.stats();
         const auto& q = result.stats;
+#ifdef HINSCAN_A5_COMPONENTS
+        std::cout << "component_arm=" << argv[6] << '\n';
+#endif
 #ifdef HINSCAN_ORDERED_BOUNDS
         std::cout << "algorithm=" << HINSCAN_ORDERED_NAME << '\n'
                   << "early_probes=" << ordered.early_probes << '\n'

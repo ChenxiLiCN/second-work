@@ -65,13 +65,19 @@ constexpr bool a4 = mode == OrderedBounds::Shared || mode == OrderedBounds::Dupl
 template<OrderedBounds mode>
 constexpr bool disjoint = mode == OrderedBounds::Disjoint || a4<mode>;
 
+template<Ablation arm>
+constexpr bool endpoints = arm!=Ablation::NoEndpoint && arm!=Ablation::Lean && arm!=Ablation::NoOwner;
+template<Ablation arm>
+constexpr bool owner_upper = arm!=Ablation::NoOwnerUpper && arm!=Ablation::NoOwner;
+
 class OrderedScan {
 public:
     OrderedScan(const FactorIndex& index, const SimilarityThreshold& eps, Count mu,
-                Count cache_bytes, OrderedStats& stats, const OrderedObserver& observer)
+                Count cache_bytes, OrderedStats& stats, const OrderedObserver& observer, Ablation arm)
         : index_(index), eps_(eps), mu_(mu), n_(index.vertex_count()), stats_(stats),
           observer_(observer), order_(n_), rank_(n_), windows_(n_), rows_(n_),
-          cache_(index, cache_bytes, true, true, false, true, false, false, false, false, true) {}
+          cache_(index, cache_bytes, true, arm!=Ablation::ForcePrefix, false, true,
+                 false, false, false, false, true), arm_(arm) {}
 
     PscanOnFliResult run(OrderedBounds bounds, MaskMode mask) {
         const auto start = Clock::now();
@@ -81,6 +87,8 @@ public:
         seed();
         auto& metrics = result_.stats;
         metrics.block_discovery_ms = elapsed(seed_start);
+        if (arm_==Ablation::NoMask || arm_==Ablation::NoBudgetMask || arm_==Ablation::NoOwnerMask)
+            mask=MaskMode::Off;
         if (mask!=MaskMode::Off && mu_<=5) {
             if (bounds!=OrderedBounds::Duplicate && bounds!=OrderedBounds::EarlyCut)
                 throw std::invalid_argument("neighborhood masks require A4-D");
@@ -93,7 +101,7 @@ public:
             case OrderedBounds::LargestPosting: qualify<OrderedBounds::LargestPosting>(); break;
             case OrderedBounds::Disjoint: qualify<OrderedBounds::Disjoint>(); break;
             case OrderedBounds::Shared: qualify<OrderedBounds::Shared>(); break;
-            case OrderedBounds::Duplicate: qualify<OrderedBounds::Duplicate>(); break;
+            case OrderedBounds::Duplicate: qualify_duplicate(); break;
             case OrderedBounds::EarlyCut:
                 if (mu_<=5) qualify<OrderedBounds::Duplicate,true>();
                 else qualify<OrderedBounds::Duplicate>();
@@ -101,6 +109,14 @@ public:
             default: throw std::invalid_argument("invalid ordered bounds mode");
         }
         metrics.prune_ms = elapsed(start);
+        if (arm_==Ablation::NoReuse) {
+            // Keep first-owner checks within qualification. Discard their
+            // coverage before connection and border recovery.
+            for (auto& row : rows_) {
+                row.cut=0;
+                row.exhausted=false;
+            }
+        }
         result_.is_core.resize(n_);
         result_.core_cluster.assign(n_, none);
         result_.noncore_clusters.resize(n_);
@@ -126,6 +142,27 @@ public:
     }
 
 private:
+    void qualify_duplicate() {
+        // Select the inner loop once per query. Do not test ablation flags
+        // on each posting or keep arrays for disabled proof families.
+        constexpr auto d=OrderedBounds::Duplicate;
+        switch (arm_) {
+            case Ablation::NoEndpoint: return qualify<d,false,Ablation::NoEndpoint>();
+            case Ablation::NoContainment: return qualify<d,false,Ablation::NoContainment>();
+            case Ablation::Lean: return qualify<d,false,Ablation::Lean>();
+            case Ablation::NoOwnerUpper: return qualify<d,false,Ablation::NoOwnerUpper>();
+            case Ablation::NoOwnerMask:
+            case Ablation::NoOwner: return qualify<d,false,Ablation::NoOwner>();
+            case Ablation::NoLargest: return qualify<d,false,Ablation::NoLargest>();
+            case Ablation::NoBudgetMask:
+            case Ablation::NoBudget: return qualify<OrderedBounds::Shared>();
+            case Ablation::NoBudgetShared:
+                return qualify<OrderedBounds::Shared,false,Ablation::NoBudgetShared>();
+            case Ablation::NoReuse: return qualify<d,false,Ablation::NoReuse>();
+            default: return qualify<d>();
+        }
+    }
+
     void prepare_order() {
         std::iota(order_.begin(), order_.end(), Id{0});
         std::sort(order_.begin(), order_.end(), [&](Id i, Id j) {
@@ -146,7 +183,7 @@ private:
             while (hi < n_ && enough(eps_, d, d, index_.degree(order_[hi]))) ++hi;
             windows_[u] = {lo,hi};
         }
-        stats_.capacity = std::min<Count>(4, mu_-1);
+        stats_.capacity = arm_==Ablation::NoReuse ? 0 : std::min<Count>(4, mu_-1);
         positives_.resize(n_*stats_.capacity);
         stats_.positive_bytes = positives_.capacity()*sizeof(Id);
         stats_.boundary_bytes = rows_.capacity()*sizeof(Row);
@@ -155,6 +192,13 @@ private:
     }
 
     void seed() {
+        if (arm_!=Ablation::NoSeed) seed_postings();
+        for (Id u : order_) {
+            if (index_.degree(u) < mu_) rows_[u].state = State::Noncore;
+        }
+    }
+
+    void seed_postings() {
         auto& metrics = result_.stats;
         for (Id w = 0; w < index_.center_count(); ++w) {
             const auto& posting = index_.degree_ordered_posting(w);
@@ -169,24 +213,21 @@ private:
                 }
             }
         }
-        for (Id u : order_) {
-            if (index_.degree(u) < mu_) rows_[u].state = State::Noncore;
-        }
     }
 
-    template<OrderedBounds bounds>
+    template<OrderedBounds bounds,Ablation arm>
     void prepare_disjoint() {
         const auto start = Clock::now();
-        bucket_.resize(index_.center_count());
-        residual_.resize(n_);
+        if constexpr (arm!=Ablation::NoOwner) bucket_.resize(index_.center_count());
+        if constexpr (owner_upper<arm>) residual_.resize(n_);
         if constexpr (a4<bounds>) {
-            owners_.resize(n_);
-            source_tags_.assign(index_.center_count(),none);
+            if constexpr (endpoints<arm>) owners_.resize(n_);
+            if constexpr (arm!=Ablation::NoBudgetShared) source_tags_.assign(index_.center_count(),none);
         }
         if constexpr (bounds == OrderedBounds::Duplicate) lengths_.resize(n_);
         // A vertex belongs to its longest posting, breaking ties by witness ID.
         // Thus bucket counts can be added even if the postings themselves overlap.
-        for (Id u = 0; u < n_; ++u) {
+        if constexpr (arm!=Ablation::NoOwner) for (Id u = 0; u < n_; ++u) {
             Id owner = none;
             Count largest = 0;
             for (Id w : index_.witnesses(u)) {
@@ -197,25 +238,27 @@ private:
                 }
             }
             if (owner != none) ++bucket_[owner];
-            if constexpr (a4<bounds>) owners_[u] = owner;
+            if constexpr (a4<bounds> && endpoints<arm>) owners_[u] = owner;
         }
         for (Id u = 0; u < n_; ++u) {
             Count covered = 0;
             for (Id w : index_.witnesses(u)) {
-                covered += bucket_[w];
+                if constexpr (owner_upper<arm>) covered += bucket_[w];
                 if constexpr (bounds == OrderedBounds::Duplicate)
                     lengths_[u] += index_.posting(w).size();
             }
-            if (covered > index_.degree(u))
-                throw std::logic_error("disjoint cover exceeds closed degree");
-            residual_[u] = static_cast<Id>(index_.degree(u) - covered);
+            if constexpr (owner_upper<arm>) {
+                if (covered > index_.degree(u))
+                    throw std::logic_error("disjoint cover exceeds closed degree");
+                residual_[u] = static_cast<Id>(index_.degree(u)-covered);
+            }
         }
         stats_.summary_bytes = (bucket_.capacity() + residual_.capacity() +
             owners_.capacity() + source_tags_.capacity()) * sizeof(Id) + lengths_.capacity()*sizeof(Count);
         stats_.summary_ms = elapsed(start);
     }
 
-    template<OrderedBounds bounds = OrderedBounds::None>
+    template<OrderedBounds bounds = OrderedBounds::None,Ablation arm=Ablation::Full>
     bool decide(Id u, Id v, OrderedPhase phase, Evidence evidence = {}) {
         if (phase == OrderedPhase::Qualification) ++stats_.qualify_checks;
         else if (phase == OrderedPhase::Connection) ++stats_.connect_checks;
@@ -227,19 +270,20 @@ private:
         while (required > 0 && enough(eps_, required-1, a, b)) --required;
         bool similar = true;
         bool need_predicate = required > 2;
-        if constexpr (bounds != OrderedBounds::None) {
+        if constexpr (bounds != OrderedBounds::None && arm!=Ablation::NoLargest) {
             if (need_predicate && evidence.largest >= required) {
                 ++stats_.posting_accepts;
                 need_predicate = false;
             }
         }
-        if constexpr (disjoint<bounds>) {
+        if constexpr (disjoint<bounds> && arm!=Ablation::NoOwner) {
             // Every common neighbor outside the shared buckets is uncovered
             // on at least one side. Equality of the upper bound is inconclusive.
             if (need_predicate && evidence.shared >= required) {
                 ++stats_.disjoint_accepts;
                 need_predicate = false;
-            } else if (need_predicate && evidence.shared + residual_[u] + residual_[v] < required) {
+            } else if (owner_upper<arm> && need_predicate &&
+                       evidence.shared + residual_[u] + residual_[v] < required) {
                 ++stats_.disjoint_rejects;
                 need_predicate = false;
                 similar = false;
@@ -249,10 +293,11 @@ private:
         if constexpr (a4<bounds>) {
             if (need_predicate) {
                 const Count k = index_.witnesses(v).size();
-                if (evidence.shared + !evidence.owns_left + !evidence.owns_right >= required) {
+                if (endpoints<arm> && evidence.shared + !evidence.owns_left + !evidence.owns_right >= required) {
                     ++stats_.endpoint_accepts;
                     need_predicate = false;
-                } else if (evidence.tables == k || evidence.tables == index_.witnesses(u).size()) {
+                } else if (arm!=Ablation::NoContainment && arm!=Ablation::Lean &&
+                           (evidence.tables == k || evidence.tables == index_.witnesses(u).size())) {
                     // The degree window already guarantees min(a,b) >= required.
                     ++stats_.containment_accepts;
                     need_predicate = false;
@@ -287,7 +332,8 @@ private:
                 active_ = u;
             }
             ++result_.stats.exact_similarity_checks;
-            if constexpr (a4<bounds>) similar = cache_.check_qualified(v, required, proof);
+            if constexpr (a4<bounds> && arm!=Ablation::NoBudgetShared)
+                similar = cache_.check_qualified(v, required, proof);
             else similar = cache_.check(v, required);
         }
         if (observer_) observer_(u,v,phase,similar);
@@ -334,14 +380,14 @@ private:
     }
 
     // The FLI lists original IDs in the same (closed degree, ID) order as rank_.
-    template<OrderedBounds bounds,bool early>
+    template<OrderedBounds bounds,bool early,Ablation arm>
     void start_row(Id u, std::vector<Cursor>& heap, Id& furthest) {
         heap.clear();
         const auto range = windows_[u];
         const auto by_rank = [&](Id vertex, Id r) { return rank_[vertex] < r; };
         for (auto w : index_.witnesses(u)) {
             // Each original source starts at most once during qualification.
-            if constexpr (a4<bounds>) source_tags_[w] = u;
+            if constexpr (a4<bounds> && arm!=Ablation::NoBudgetShared) source_tags_[w] = u;
             const auto& list = index_.degree_ordered_posting(w);
             const auto first = std::lower_bound(list.begin(), list.end(), range.begin, by_rank);
             const auto last = std::lower_bound(first, list.end(), range.end, by_rank);
@@ -356,7 +402,7 @@ private:
         std::make_heap(heap.begin(), heap.end());
     }
 
-    template<OrderedBounds bounds,bool early>
+    template<OrderedBounds bounds,bool early,Ablation arm>
     Id pop_candidate(Id u, std::vector<Cursor>& heap, Evidence& evidence, Id& furthest) {
         const auto r = heap.front().rank;
         do {
@@ -365,15 +411,17 @@ private:
             if constexpr (bounds != OrderedBounds::None) {
                 // Use the full posting, not the degree-compatible slice.
                 const Count size = index_.posting(entry.witness).size();
-                evidence.largest = std::max(evidence.largest, size);
+                if constexpr (arm!=Ablation::NoLargest) evidence.largest = std::max(evidence.largest, size);
                 if constexpr (bounds == OrderedBounds::Duplicate) evidence.shared_length += size;
             }
             if constexpr (a4<bounds>) {
                 ++evidence.tables;
-                evidence.owns_left |= entry.witness == owners_[u];
-                evidence.owns_right |= entry.witness == owners_[order_[r]];
+                if constexpr (endpoints<arm>) {
+                    evidence.owns_left |= entry.witness == owners_[u];
+                    evidence.owns_right |= entry.witness == owners_[order_[r]];
+                }
             }
-            if constexpr (disjoint<bounds>)
+            if constexpr (disjoint<bounds> && arm!=Ablation::NoOwner)
                 evidence.shared += bucket_[entry.witness];
             ++result_.stats.degree_bucket_posting_entries_read;
             ++entry.next;
@@ -388,9 +436,9 @@ private:
         return order_[r];
     }
 
-    template<OrderedBounds bounds,bool early=false>
+    template<OrderedBounds bounds,bool early=false,Ablation arm=Ablation::Full>
     void qualify() {
-        if constexpr (disjoint<bounds>) prepare_disjoint<bounds>();
+        if constexpr (disjoint<bounds>) prepare_disjoint<bounds,arm>();
         const auto start = Clock::now();
         std::vector<Id> lower(n_,1), upper(n_);
         for (Id u : order_) upper[u] = static_cast<Id>(index_.degree(u));
@@ -406,11 +454,11 @@ private:
             auto& row = rows_[u];
             if (row.state != State::Pending) continue;
             Id furthest=0;
-            start_row<bounds,early>(u,heap,furthest);
+            start_row<bounds,early,arm>(u,heap,furthest);
             Count owned = 0;
             while (!heap.empty() && row.state == State::Pending) {
                 Evidence evidence;
-                const Id v = pop_candidate<bounds,early>(u,heap,evidence,furthest);
+                const Id v = pop_candidate<bounds,early,arm>(u,heap,evidence,furthest);
                 if (u == v) continue;
                 ++stats_.qualify_candidates;
                 row.cut = rank_[v]+1;
@@ -422,8 +470,10 @@ private:
                     }
                 }
                 ++owned;
-                const bool similar = decide<bounds>(u,v,OrderedPhase::Qualification,evidence);
-                if (similar) save_positive(u,v);
+                const bool similar = decide<bounds,arm>(u,v,OrderedPhase::Qualification,evidence);
+                if constexpr (arm!=Ablation::NoReuse) {
+                    if (similar) save_positive(u,v);
+                }
                 update(u,similar);
                 update(v,similar);
             }
@@ -488,7 +538,7 @@ private:
                 if (result_.is_core[v]) core_ranks_.push_back(rank_[v]);
             }
             offsets_[w+1] = core_ranks_.size();
-            if (core_ranks_.size() == begin) continue;
+            if (core_ranks_.size() == begin || arm_==Ablation::NoStar) continue;
             const Id first = order_[core_ranks_[begin]];
             auto end = begin+1;
             for (; end < core_ranks_.size(); ++end) {
@@ -612,6 +662,7 @@ private:
     std::vector<Row> rows_;
     std::vector<std::size_t> offsets_, star_end_;
     ExactNeighborhoodCache cache_;
+    const Ablation arm_;
     NeighborhoodMask masks_;
     bool use_masks_ = false;
     Id active_ = none;
@@ -621,7 +672,10 @@ private:
 
 PscanOnFliResult run_ordered_scan(const FactorIndex& index, const SimilarityThreshold& threshold,
                                   Count mu, Count cache_bytes, OrderedStats& stats,
-                                  const OrderedObserver& observe, OrderedBounds bounds, MaskMode mask) {
+                                  const OrderedObserver& observe, OrderedBounds bounds, MaskMode mask,
+                                  Ablation arm) {
+    if (arm!=Ablation::Full && (mu!=5 || bounds!=OrderedBounds::Duplicate || mask!=MaskMode::Fixed1024))
+        throw std::invalid_argument("component experiments require A5-1024 and mu=5");
     pscan_mu_from_hinscan(mu);
     if (!threshold.numerator || threshold.numerator > threshold.denominator)
         throw std::invalid_argument("V2 requires epsilon in (0,1]");
@@ -635,7 +689,7 @@ PscanOnFliResult run_ordered_scan(const FactorIndex& index, const SimilarityThre
         empty.stats.outlier_vertices = index.vertex_count();
         return empty;
     }
-    auto result = OrderedScan(index,threshold,mu,cache_bytes,stats,observe).run(bounds,mask);
+    auto result = OrderedScan(index,threshold,mu,cache_bytes,stats,observe,arm).run(bounds,mask);
     result.stats.candidate_vertices_emitted = stats.qualify_candidates +
         stats.connect_candidates + stats.border_candidates;
     return result;
