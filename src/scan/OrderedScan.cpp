@@ -406,7 +406,19 @@ private:
                 similar = cache_.check_qualified(v, required, proof);
             else similar = cache_.check(v, required);
         }
-        if (observer_) observer_(u,v,phase,similar);
+        if (observer_) {
+#ifdef HINSCAN_A8_AUDIT
+            const auto& data=cache_.stats();
+            stats_.observed_prefix=data.witness_entries_read;
+            stats_.observed_stream=data.streaming_posting_entries;
+            stats_.observed_full=data.list_checks+data.bitmap_checks+data.streaming_checks;
+            stats_.observed_units=data.intersection_units;
+            stats_.observed_mask=stats_.mask.tests;
+            stats_.observed_cache=result_.stats.exact_similarity_checks;
+            stats_.observed_required=required;
+#endif
+            observer_(u,v,phase,similar);
+        }
         return similar;
     }
 

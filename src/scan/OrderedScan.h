@@ -31,6 +31,11 @@ inline constexpr std::array<std::pair<std::string_view,Ablation>,16> ordered_abl
 }};
 
 struct OrderedStats {
+#ifdef HINSCAN_A8_AUDIT
+    // Snapshot consumed synchronously by the isolated trace target only.
+    std::uint64_t observed_prefix=0, observed_stream=0, observed_full=0, observed_units=0;
+    std::uint64_t observed_mask=0, observed_cache=0, observed_required=0;
+#endif
     MaskStats mask;
     PilotStats pilot;
     std::uint64_t early_probes = 0, early_skips = 0;
