@@ -1,4 +1,7 @@
 #include "scan/ExactNeighborhoodCache.h"
+#ifdef HINSCAN_A9_AUDIT
+#include "scan/OverlapAudit.h"
+#endif
 #include "scan/QueryProfile.h"
 #include <algorithm>
 #include <chrono>
@@ -427,6 +430,9 @@ void ExactNeighborhoodCache::activate(VertexId v) {
         if (reverse_witness_counts_) witness_sweep_ = {};
     }
     active_vertex_ = canonical_[v];
+#ifdef HINSCAN_A9_AUDIT
+    OverlapAudit::get(index_).activated(v,active_vertex_,!rows_[active_vertex_]);
+#endif
     const auto& row = get(v);
     if (row.kind == Kind::DenseBitmap) {
         active_ = row.words;
@@ -598,7 +604,15 @@ bool ExactNeighborhoodCache::check_qualified(VertexId right, std::uint64_t requi
                                               const QualificationEvidence& evidence) {
     if (witness_prefix_offsets_.empty() || canonical_[evidence.source] != active_vertex_)
         throw std::logic_error("invalid qualification source or prefix mode");
+#ifdef HINSCAN_A9_AUDIT
+    const auto before=stats_;
+    const auto result=check_impl<true>(right,required,&evidence);
+    OverlapAudit::get(index_).observe(evidence,right,canonical_[right],required,result,
+                                      active_,before,stats_);
+    return result;
+#else
     return check_impl<true>(right,required,&evidence);
+#endif
 }
 
 template<bool qualified>
@@ -809,6 +823,10 @@ bool ExactNeighborhoodCache::check_impl(VertexId right, std::uint64_t required,
         };
         auto finish = [&](bool answer, std::uint64_t upper) {
             remember(found, upper);
+#ifdef HINSCAN_A9_AUDIT
+            if constexpr (qualified)
+                OverlapAudit::get(index_).streamed(seen==degree);
+#endif
             if (single_pass_) {
                 if (seen == degree) {
                     ++stats_.single_pass_complete;
