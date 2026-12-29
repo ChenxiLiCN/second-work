@@ -32,6 +32,9 @@ struct DeferredAudit {
         bool operator<(const Request& other) const { return key<other.key; }
     };
     std::vector<Request> ledger;
+#ifdef HINSCAN_A12_AUDIT
+    U records=0;
+#endif
     U prefix=0,stream=0;
     static void check(bool ok,const char* why) {
         if (!ok) throw std::logic_error(why);
@@ -69,8 +72,14 @@ struct DeferredAudit {
         return false;
     }
     void record(Id u,Id v,OrderedPhase phase,bool yes,const ExactNeighborhoodCacheStats& c) {
+#ifdef HINSCAN_A12_AUDIT
+        // Do not retain an O(requests) ledger for the pressure experiments.
+        (void)u; (void)v; (void)phase; (void)yes;
+        ++records;
+#else
         const U key=(U(std::min(u,v))<<32)|std::max(u,v);
         ledger.push_back({key,c.witness_entries_read-prefix,c.streaming_posting_entries-stream,phase,yes});
+#endif
         prefix=c.witness_entries_read;
         stream=c.streaming_posting_entries;
     }
@@ -84,7 +93,11 @@ struct DeferredAudit {
     void verify(const OrderedStats& stats,const PscanOnFliStats& result) {
         check(retained==transferred+late_nn+same_label+late_check,"unresolved cross-row records");
         check(!stats.spilled_rows && peak_slots<=3,"slot overflow");
+#ifdef HINSCAN_A12_AUDIT
+        check(records==result.exact_similarity_checks && prefix==result.adaptive_cache.witness_entries_read
+#else
         check(ledger.size()==result.exact_similarity_checks && prefix==result.adaptive_cache.witness_entries_read
+#endif
               && stream==result.adaptive_cache.streaming_posting_entries,"missing backend record");
         std::sort(ledger.begin(),ledger.end());
         for (std::size_t i=1;i<ledger.size();++i)

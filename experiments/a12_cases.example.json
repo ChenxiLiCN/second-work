@@ -1,0 +1,12 @@
+{
+  "new_text_graph": {
+    "raw": "data/raw/hin_text/your_graph",
+    "path": "A-B-A",
+    "epsilon": "0.5"
+  },
+  "new_index_graph": {
+    "index": "data/derived/your_graph/base.bri",
+    "path": "A-B-C-B-A",
+    "epsilon": "0.9"
+  }
+}

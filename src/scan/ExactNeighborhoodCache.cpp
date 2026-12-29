@@ -1,4 +1,7 @@
 #include "scan/ExactNeighborhoodCache.h"
+#ifdef HINSCAN_A12_AUDIT
+#include "scan/PressureAudit.h"
+#endif
 #ifdef HINSCAN_A9_AUDIT
 #include "scan/OverlapAudit.h"
 #endif
@@ -650,11 +653,21 @@ bool ExactNeighborhoodCache::check_impl(VertexId right, std::uint64_t required,
     };
     const bool pressure = budget_ == 0 ||
         (stats_.evictions >= 1024 && stats_.misses > stats_.hits / 4);
+#ifdef HINSCAN_A12_AUDIT
+    // max_missing sums private lengths minus one per private posting.
+    // Adding the total witness count upper-bounds all new private reads.
+    const auto& witnesses=index_.witnesses(right_vertex);
+    PressureAudit::Visit visit_gate(stats_,qualified,bool(rows_[right_vertex]),pressure,
+                                    qualified ? evidence->max_missing+witnesses.size() : 0);
+    const bool prefix_pressure=visit_gate.enable;
+#else
+    const bool prefix_pressure=pressure;
+#endif
     // N(right) is the UNION of its nonempty witness postings. For the fixed
     // active N(left), max |N(left) intersect S(w)| is a lower bound and their
     // SUM is an upper bound. Overlap is never counted as a lower bound.
     // Only exact counts reach the sum. An incomplete prefix proves exclusion.
-    if (witness_bounds_ && (!pressure_only_ || pressure) &&
+    if (witness_bounds_ && (!pressure_only_ || prefix_pressure) &&
         !index_.witnesses(right_vertex).empty()) {
         HIN_PROFILE_SCOPE(WitnessBounds);
         ++stats_.witness_bound_checks;
