@@ -1,5 +1,8 @@
 #include "scan/OrderedScan.h"
 #include "scan/ScanCommon.h"
+#ifdef HINSCAN_A11_AUDIT
+#include "scan/DeferredAudit.h"
+#endif
 #ifdef HINSCAN_A10_AUDIT
 #include "scan/ProbeAudit.h"
 #endif
@@ -144,6 +147,9 @@ public:
             memberships();
             stats_.membership_ms = elapsed(membership_start);
         }
+#ifdef HINSCAN_A11_AUDIT
+        finish_deferred();
+#endif
         detail::assign_roles(index_, result_, metrics);
         metrics.core_ms = stats_.connection_ms;
         metrics.noncore_ms = stats_.membership_ms + metrics.role_ms;
@@ -410,6 +416,18 @@ private:
 #endif
         }
         if (need_predicate) {
+#ifdef HINSCAN_A11_AUDIT
+            auto& audit=*DeferredAudit::current;
+            if (phase==OrderedPhase::Qualification && audit.allow) {
+                if ((audit.mode==DeferredAudit::All || audit.mode==DeferredAudit::Noncore)
+                    && active_!=u) {
+                    cache_.activate(u);
+                    active_=u;
+                }
+                audit.push(v,required,proof);
+                return false; // caller checks held before committing any vote
+            }
+#endif
             if (phase == OrderedPhase::Qualification) ++stats_.qualify_predicates;
             if (active_ != u) {
                 cache_.activate(u);
@@ -419,6 +437,9 @@ private:
             if constexpr (a4<bounds> && arm!=Ablation::NoBudgetShared)
                 similar = cache_.check_qualified(v, required, proof);
             else similar = cache_.check(v, required);
+#ifdef HINSCAN_A11_AUDIT
+            audit.record(u,v,phase,similar,cache_.stats());
+#endif
         }
 #ifdef HINSCAN_A10_AUDIT
         if (tracked) ProbeAudit::current->record(u,v,similar,cache_.stats());
@@ -537,6 +558,10 @@ private:
 
     template<OrderedBounds bounds,bool early=false,Ablation arm=Ablation::Full>
     void qualify() {
+#ifdef HINSCAN_A11_AUDIT
+        auto& audit=*DeferredAudit::current;
+        audit.check(mu_==5 && arm==Ablation::NoEndpoint && !early,"unsupported A11 schedule");
+#endif
         if constexpr (disjoint<bounds>) prepare_disjoint<bounds,arm>();
         const auto start = Clock::now();
         std::vector<Id> lower(n_,1), upper(n_);
@@ -562,19 +587,50 @@ private:
                 ++stats_.qualify_candidates;
                 row.cut = rank_[v]+1;
                 if constexpr (!early) {
-                    if (rank_[u] < rows_[v].cut) {
+                    if (rank_[u] < rows_[v].cut
+#ifdef HINSCAN_A11_AUDIT
+                        && !audit.take(v,u) // unvoted exception changes owner
+#endif
+                    ) {
                         // Earlier owner already updated u, even if its buffer spilled.
                         ++stats_.incoming;
                         continue;
                     }
                 }
                 ++owned;
+#ifdef HINSCAN_A11_AUDIT
+                audit.begin(rows_[v].state==State::Core,rows_[v].state==State::Noncore,lower[u]);
+#endif
                 const bool similar = decide<bounds,arm>(u,v,OrderedPhase::Qualification,evidence);
+#ifdef HINSCAN_A11_AUDIT
+                if (audit.held) continue;
+#endif
                 if constexpr (arm!=Ablation::NoReuse) {
                     if (similar) save_positive(u,v);
                 }
                 update(u,similar);
                 update(v,similar);
+#ifdef HINSCAN_A11_AUDIT
+                // Release while a held vote could be decisive. The saved
+                // budget is still valid for this source and its witness tags.
+                while (audit.top && row.state==State::Pending && lower[u]+audit.top>=mu_) {
+                    const auto ticket=audit.stack[--audit.top];
+                    ++audit.released;
+                    if (active_!=u) {
+                        cache_.activate(u);
+                        active_=u;
+                    }
+                    QualificationEvidence proof{source_tags_,u,true,ticket.slack,ticket.max_missing};
+                    ++stats_.qualify_predicates;
+                    ++result_.stats.exact_similarity_checks;
+                    const bool yes=cache_.check_qualified(ticket.v,ticket.required,proof);
+                    audit.record(u,ticket.v,OrderedPhase::Qualification,yes,cache_.stats());
+                    if (observer_) observer_(u,ticket.v,OrderedPhase::Qualification,yes);
+                    if (yes) save_positive(u,ticket.v);
+                    update(u,yes);
+                    update(ticket.v,yes);
+                }
+#endif
             }
             if (row.spilled) stats_.spill_owned_pairs += owned;
             if (heap.empty()) {
@@ -586,9 +642,29 @@ private:
                 } else row.exhausted = true;
                 if (row.state == State::Pending) row.state = State::Noncore;
             }
+#ifdef HINSCAN_A11_AUDIT
+            if (audit.top) {
+                audit.check(row.state==State::Noncore && lower[u]+audit.top<mu_,
+                            "undecided core or invalid residual capacity");
+                unsigned out=0;
+                for (unsigned k=0;k<audit.top;++k) {
+                    Id v=audit.stack[k].v;
+                    if (rows_[v].state==State::Noncore) ++audit.discard_nn;
+                    else {
+                        audit.exceptions[u][out++]=v;
+                        ++audit.retained;
+                    }
+                }
+                audit.left_rows+=out!=0;
+                audit.top=0;
+            }
+#endif
         }
         stats_.qualification_ms = elapsed(start);
         const auto& c = cache_.stats();
+#ifdef HINSCAN_A11_AUDIT
+        audit.close_qualification(c);
+#endif
         stats_.qualify_prefix_checks = c.witness_bound_checks;
         stats_.qualify_prefix_reads = c.witness_entries_read;
         stats_.qualify_full_checks = c.list_checks + c.bitmap_checks + c.streaming_checks;
@@ -747,6 +823,34 @@ private:
             });
         }
     }
+
+#ifdef HINSCAN_A11_AUDIT
+    void finish_deferred() {
+        auto& audit=*DeferredAudit::current;
+        if (audit.mode==DeferredAudit::Fixed) return;
+        // An exhausted noncore can still have untested core neighbors.
+        for (Id u:order_) {
+            auto& groups=result_.noncore_clusters[u];
+            for (Id v:audit.exceptions[u]) {
+                if (v==DeferredAudit::empty) continue;
+                audit.check(!result_.is_core[u],"deferred owner is core");
+                if (!result_.is_core[v]) {++audit.late_nn; continue;}
+                const Id label=result_.core_cluster[v];
+                if (std::find(groups.begin(),groups.end(),label)!=groups.end()) {
+                    ++audit.same_label;
+                    continue;
+                }
+                ++audit.late_check;
+                const auto before=result_.stats.exact_similarity_checks;
+                if (decide(u,v,OrderedPhase::Border)) {
+                    groups.push_back(label);
+                    ++audit.late_yes;
+                }
+                audit.late_backend+=result_.stats.exact_similarity_checks-before;
+            }
+        }
+    }
+#endif
 
     const FactorIndex& index_;
     const SimilarityThreshold& eps_;
