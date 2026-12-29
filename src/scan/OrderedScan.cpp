@@ -1,5 +1,8 @@
 #include "scan/OrderedScan.h"
 #include "scan/ScanCommon.h"
+#ifdef HINSCAN_A10_AUDIT
+#include "scan/ProbeAudit.h"
+#endif
 
 #include <chrono>
 #include <limits>
@@ -384,16 +387,27 @@ private:
         }
         // Before activation so a rejected pair need not construct either row.
         // Only qualification has merged every common posting.
+#ifdef HINSCAN_A10_AUDIT
+        bool tracked=false;
+#endif
         if (need_predicate && use_masks_) {
             auto& m = stats_.mask;
             const Count copies = phase==OrderedPhase::Qualification ? evidence.tables : 1;
-            if (masks_.upper(u,v,a,b,copies,m)<required) {
+            const auto upper=masks_.upper(u,v,a,b,copies,m);
+            if (upper<required) {
                 ++m.rejects;
                 if (phase==OrderedPhase::Qualification) ++m.qualify_rejects;
                 else if (phase==OrderedPhase::Connection) ++m.connect_rejects;
                 else ++m.border_rejects;
                 similar = need_predicate = false;
             }
+#ifdef HINSCAN_A10_AUDIT
+            else if (phase==OrderedPhase::Qualification) {
+                tracked=true;
+                need_predicate=!ProbeAudit::current->filter(u,v,required,evidence.largest,
+                                                            upper,source_tags_,similar);
+            }
+#endif
         }
         if (need_predicate) {
             if (phase == OrderedPhase::Qualification) ++stats_.qualify_predicates;
@@ -406,6 +420,9 @@ private:
                 similar = cache_.check_qualified(v, required, proof);
             else similar = cache_.check(v, required);
         }
+#ifdef HINSCAN_A10_AUDIT
+        if (tracked) ProbeAudit::current->record(u,v,similar,cache_.stats());
+#endif
         if (observer_) {
 #ifdef HINSCAN_A8_AUDIT
             const auto& data=cache_.stats();
