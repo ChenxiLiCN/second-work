@@ -257,6 +257,8 @@ struct Work {
     U cells=0,neighbors=0,edges2=0,expanded=0;
     std::array<U,7> rows{};
     double left_ms=0,right_ms=0,score_ms=0;
+    double contains_ms=0,submit_ms=0;
+    U external=0,right_items=0,local_pairs=0;
     U bytes() const {return ids*4+chunks*12;}
 };
 inline unsigned band(U n) {
@@ -374,88 +376,145 @@ struct Oracle {
     }
 };
 
-template<bool Packed>
+// Source order and pair orientation are independent of the bit coordinates.
+struct NaturalOrder {
+    Id vertex(Id rank) const {return rank;}
+    Id position(Id v) const {return v;}
+    bool owns(Id i,Id j) const {return i<j;}
+};
+
+inline bool contained(const std::vector<Id>& a,const std::vector<Id>& b) {
+    return a.size()>=b.size()?std::includes(a.begin(),a.end(),b.begin(),b.end()):
+                              std::includes(b.begin(),b.end(),a.begin(),a.end());
+}
+
+template<unsigned Block>
+struct RequestMask {
+    using Word=std::conditional_t<Block==32,unsigned,U>;
+    std::array<Word,(Block+63)/64> words{};
+    void set(unsigned p) { words[p/64]|=Word{1}<<(p%64); }
+    bool has(unsigned p) const { return words[p/64]&(Word{1}<<(p%64)); }
+    bool empty() const {
+        for (Word w:words) if (w) return false;
+        return true;
+    }
+    unsigned count() const {
+        unsigned c=0;
+        for (Word w:words) c+=weight(w);
+        return c;
+    }
+    template<class Visit> void each(Visit visit) const {
+        for (unsigned k=0;k<words.size();++k)
+            for (Word w=words[k];w;w&=w-1) visit(64*k+lowbit(w));
+    }
+};
+
+template<bool Packed,unsigned Block=WIDTH>
 struct Batch {
     const Layout& l;
     std::vector<Row<Packed>> left,right;
-    std::vector<unsigned> wanted;
+    std::vector<RequestMask<Block>> wanted;
     std::vector<Id> touched;
     explicit Batch(const Layout& layout):l(layout),wanted(l.c.size.size()) {
         const U n=l.domain();
-        for (unsigned i=0;i<WIDTH;++i) left.emplace_back(n);
+        left.reserve(Block);
+        for (unsigned i=0;i<Block;++i) left.emplace_back(n);
         for (unsigned i=0;i<PAGE;++i) right.emplace_back(n);
     }
     struct Ignore { void operator()(Id,Id,Id) const {} };
-    template<class Sink=Ignore>
-    void run(Id first,Work& s,Oracle* oracle,Sink consume={}) {
+    template<class Sink=Ignore,class Order=NaturalOrder>
+    void run(Id first,Work& s,Oracle* oracle,Sink consume={},const Order& order={}) {
         const auto& c=l.c;
-        const Id stop=Id(std::min<U>(U(first)+WIDTH,c.size.size()));
+        const Id stop=Id(std::min<U>(U(first)+Block,c.size.size()));
         auto start=Clock::now();
-        for (Id v:touched) wanted[v]=0;
+        for (Id v:touched) wanted[v]={};
         touched.clear();
-        for (Id i=first;i<stop;++i) {
-            auto& row=left[i-first];
+        for (Id rank=first;rank<stop;++rank) {
+            const Id i=order.vertex(rank);
+            auto& row=left[rank-first];
             row.expand(l,i,s);
             row.each(l,[&](Id j){
-                if (j<=i) return;
-                if (!wanted[j]) touched.push_back(j);
-                wanted[j]|=1U<<(i-first);
+                if (!order.owns(i,j)) return;
+                if (wanted[j].empty()) touched.push_back(j);
+                wanted[j].set(rank-first);
             });
         }
         std::sort(touched.begin(),touched.end());
         s.left_ms+=ms(start);
         if (oracle) {
+            check(Block==WIDTH && std::is_same_v<Order,NaturalOrder>,"sample oracle requires original order");
             oracle->begin(first,stop);
             U expected=0;
             for (Id j:oracle->touched) {
                 if (j<=first) continue;
                 const unsigned possible=j>=stop ? ~0U : (1U<<(j-first))-1;
                 const auto bits=oracle->seen[j]&possible;
-                check(wanted[j]==bits,"missing or extra candidate");
+                check(wanted[j].words[0]==bits,"missing or extra candidate");
                 expected+=bits!=0;
             }
             check(expected==touched.size(),"wrong number of distinct right endpoints");
         }
         for (U a=0;a<touched.size();a+=PAGE) {
             const U end=std::min<U>(a+PAGE,touched.size());
-            std::array<std::array<U,WIDTH>,PAGE> scores{};
-            std::array<unsigned,PAGE> needs{};
+            // Every requested cell is written before submission. Only the
+            // small-graph oracle also reads the unrequested positions.
+            std::array<std::array<U,Block>,PAGE> scores;
+            if (oracle) scores={};
+            std::array<RequestMask<Block>,PAGE> needs{};
+            std::array<Id,PAGE> slot{};
             start=Clock::now();
             for (U k=a;k<end;++k) {
                 const Id j=touched[k];
+                const Id rank=order.position(j);
+                slot[k-a]=rank>=first && rank<stop?rank-first:none;
                 const auto& y=c.factors(j);
-                for (unsigned bits=wanted[j];bits;bits&=bits-1) {
-                    const auto p=lowbit(bits);
-                    const Id i=first+p;
+                wanted[j].each([&](unsigned p) {
+                    const Id i=order.vertex(first+p);
                     const auto& x=c.factors(i);
-                    if (std::includes(x.begin(),x.end(),y.begin(),y.end()) ||
-                        std::includes(y.begin(),y.end(),x.begin(),x.end())) {
+                    if (contained(x,y)) {
                         ++s.containment;
                         scores[k-a][p]=std::min(c.degree[i],c.degree[j]);
-                    } else needs[k-a]|=1U<<p;
-                }
-                if (j>=stop && needs[k-a]) {
-                    right[k-a].expand(l,j,s);
+                    } else needs[k-a].set(p);
+                });
+            }
+            const auto ready=Clock::now();
+            s.contains_ms+=std::chrono::duration<double,std::milli>(ready-start).count();
+            for (U k=a;k<end;++k) {
+                if (slot[k-a]==none && !needs[k-a].empty()) {
+                    const U before=s.chunks+s.ids;
+                    right[k-a].expand(l,touched[k],s);
+                    s.right_items+=s.chunks+s.ids-before;
+                    s.external+=needs[k-a].count();
                     ++s.rights;
-                }
+                } else s.local_pairs+=needs[k-a].count();
             }
             s.right_ms+=ms(start);
             start=Clock::now();
             for (U k=a;k<end;++k) {
-                const Id j=touched[k];
-                const auto& r=j<stop ? left[j-first] : right[k-a];
-                for (unsigned bits=wanted[j];bits;bits&=bits-1) {
-                    const unsigned p=lowbit(bits);
+                const auto& r=slot[k-a]!=none ? left[slot[k-a]] : right[k-a];
+                wanted[touched[k]].each([&](unsigned p) {
                     auto& value=scores[k-a][p];
-                    if (needs[k-a]&(1U<<p)) value=left[p].intersect(r,l,s);
-                    consume(first+p,j,Id(value));
+                    if (needs[k-a].has(p)) value=left[p].intersect(r,l,s);
                     s.sum_common+=value;
                     ++s.pairs;
-                }
+                });
             }
             s.score_ms+=ms(start);
-            if (oracle) for (U k=a;k<end;++k)
-                oracle->verify(touched[k],wanted[touched[k]],scores[k-a]);
+            if constexpr (!std::is_same_v<Sink,Ignore>) {
+                start=Clock::now();
+                for (U k=a;k<end;++k) {
+                    const Id j=touched[k];
+                    wanted[j].each([&](unsigned p) {
+                        const Id i=order.vertex(first+p);
+                        consume(std::min(i,j),std::max(i,j),Id(scores[k-a][p]));
+                    });
+                }
+                s.submit_ms+=ms(start);
+            }
+            if constexpr (Block==WIDTH) {
+                if (oracle) for (U k=a;k<end;++k)
+                    oracle->verify(touched[k],wanted[touched[k]].words[0],scores[k-a]);
+            }
         }
     }
 };

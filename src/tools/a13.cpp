@@ -56,12 +56,16 @@ void plan(const HinGraph& graph) {
 }
 
 void build(int argc,char** argv) {
-    check(argc==7 || argc==8,"usage: a13 build BRI PATH M owner|raw|hybrid FILE [pair_limit]");
+    check(argc>=7 && argc<=10,"usage: a13 build BRI PATH M owner|raw|hybrid FILE [pair_limit [original|grouped|cost|auto [32|64|256]]]");
     const auto start=Clock::now();
     const Id m=minimum(argv[4]);
     const std::string name=argv[3],label=argv[5];
     const auto mode=label=="owner"?Mode::Owner:label=="raw"?Mode::Raw:Mode::Hybrid;
     check(label=="owner" || label=="raw" || label=="hybrid","bad layout");
+    const std::string order=argc>=9?argv[8]:"original";
+    check(order=="original" || order=="grouped" || order=="cost" || order=="auto","bad build order");
+    const auto schedule=order=="grouped"?BuildOrder::Grouped:order=="cost"?BuildOrder::GroupedCost:
+                        order=="auto"?BuildOrder::Auto:BuildOrder::Original;
     check(!fs::exists(argv[6]),"choose a new certificate file");
     const auto graph=HinGraph::load_binary(argv[2]);
     const auto path=parse(graph,name);
@@ -69,11 +73,23 @@ void build(int argc,char** argv) {
     auto f=FactorIndex::build(graph,path);
     const auto ready=Clock::now();
     BuildStats b;
-    const auto index=Certificate::build(f,name,m,mode,b,argc==8?number(argv[7]):0);
+    const auto width=argc==10?number(argv[9]):WIDTH;
+    check(width==32 || width==64 || width==256,"invalid source block width");
+    const auto index=Certificate::build(f,name,m,mode,b,argc>=8?number(argv[7]):0,schedule,unsigned(width));
     const auto built=Clock::now();
     index.save(argv[6]);
     const auto saved=Clock::now();
     auto diff=[](auto x,auto y){return std::chrono::duration<double,std::milli>(x-y).count();};
+    std::cout<<"build_order="<<order<<"\nselected_order="<<b.selected
+             <<"\nblock_width="<<b.width<<"\nscratch_bytes="<<b.scratch_bytes
+             <<"\nplan_ms="<<b.plan_ms<<"\nleft_ms="<<b.left_ms
+             <<"\ncontains_ms="<<b.contains_ms<<"\nright_ms="<<b.right_ms
+             <<"\nintersection_ms="<<b.intersection_ms<<"\ntop_ms="<<b.top_ms
+             <<"\nright_items="<<b.right_items<<"\nexternal_pairs="<<b.external
+             <<"\nlocal_pairs="<<b.local_pairs<<"\ncommon_sum="<<b.common_sum<<'\n';
+    if (schedule==BuildOrder::Auto) for (unsigned k=0;k<b.estimates.size();++k)
+        std::cout<<"predicted_items_"<<k<<"="<<b.estimates[k].items
+                 <<"\npredicted_builds_"<<k<<"="<<b.estimates[k].builds<<'\n';
     std::cout<<"algorithm=a13_build\nlayout="<<label<<"\nmaximum="<<m
              <<"\nvertices="<<index.of.size()<<"\nclasses="<<b.classes
              <<"\nprojected_edges="<<b.original_edges<<"\nclass_pairs="<<b.pairs

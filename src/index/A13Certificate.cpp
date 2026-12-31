@@ -109,31 +109,142 @@ public:
     }
 };
 
+// Layout and class IDs never change. ID orientation and cost orientation
+// each choose one direction per unordered pair, even across source blocks.
+struct SourceOrder {
+    std::vector<Id> order,rank;
+    std::vector<U> cost;
+    bool grouped=false,expensive_first=false;
+    Id vertex(Id r) const {return grouped?order[r]:r;}
+    Id position(Id i) const {return grouped?rank[i]:i;}
+    bool owns(Id i,Id j) const {
+        if (expensive_first && cost[i]!=cost[j]) return cost[i]>cost[j];
+        return i<j;
+    }
+
+    SourceOrder(const Layout& l,BuildOrder mode,BuildStats& b) {
+        if (mode==BuildOrder::Original) return;
+        const auto& c=l.c;
+        const auto n=c.size.size();
+        order.resize(n);
+        std::iota(order.begin(),order.end(),0U);
+        rank.resize(n);
+        cost.assign(n,0);
+        std::vector<Id> owner(n,none);
+        for (Id i:order) for (Id w:c.factors(i)) {
+            Id& p=owner[i];
+            if (p==none || c.f.posting(w).size()>c.f.posting(p).size() ||
+                (c.f.posting(w).size()==c.f.posting(p).size() && w<p)) p=w;
+            cost[i]+=l.lengths[w];
+        }
+        std::sort(order.begin(),order.end(),[&](Id i,Id j){
+            return owner[i]!=owner[j]?owner[i]<owner[j]:i<j;
+        });
+        for (Id r=0;r<n;++r) rank[order[r]]=r;
+        // Options: 0 original, 1 grouped, 2 original + cost, 3 grouped + cost.
+        b.selected=mode==BuildOrder::Grouped?1:3;
+        if (mode==BuildOrder::Auto) {
+            estimate(l,b);
+            b.selected=0;
+            for (unsigned k=1;k<4;++k) {
+                const auto& x=b.estimates[k];
+                const auto& y=b.estimates[b.selected];
+                if (x.items<y.items || (x.items==y.items && x.builds<y.builds)) b.selected=k;
+            }
+        }
+        grouped=b.selected&1;
+        expensive_first=b.selected&2;
+    }
+
+    // One extra pass over rows. For target j, each eligible external block
+    // builds j exactly once. Timestamps avoid a per-j scan of all blocks.
+    void estimate(const Layout& l,BuildStats& b) const {
+        Row<true> row(l.domain());
+        Work ignored;
+        const auto width=b.width;
+        std::vector<std::array<Id,4>> last((rank.size()+width-1)/width);
+        for (auto& record:last) record.fill(none);
+        for (Id j=0;j<rank.size();++j) {
+            row.expand(l,j,ignored);
+            row.each(l,[&](Id i){
+                const bool natural=i<j;
+                const bool oriented=cost[i]==cost[j]?natural:cost[i]>cost[j];
+                if (!natural && !oriented) return;
+                const Id flat=i/width,group=rank[i]/width;
+                const bool outside=flat!=j/width,apart=group!=rank[j]/width;
+                if (!outside && !apart) return;
+                if (contained(l.c.factors(i),l.c.factors(j))) return;
+                for (unsigned k=0;k<4;++k) {
+                    if (!(k&2?oriented:natural) || !(k&1?apart:outside)) continue;
+                    Id& stamp=last[k&1?group:flat][k];
+                    if (stamp==j) continue;
+                    stamp=j;
+                    ++b.estimates[k].builds;
+                    b.estimates[k].items+=cost[j];
+                }
+            });
+        }
+    }
+};
+
+template<bool Packed,unsigned Block>
+void process(const Layout& l,Builder& builder,BuildStats& stats,Work& work,const SourceOrder& plan) {
+    Batch<Packed,Block> batch(l);
+    for (U i=0;i<l.c.size.size();i+=Block)
+        batch.run(Id(i),work,nullptr,[&](Id u,Id v,Id common){builder.submit(u,v,common);},plan);
+    stats.scratch_bytes=batch.wanted.capacity()*sizeof(RequestMask<Block>)+batch.touched.capacity()*sizeof(Id);
+    for (const auto* rows:{&batch.left,&batch.right}) for (const auto& r:*rows)
+        stats.scratch_bytes+=r.data.capacity()*sizeof(r.data[0])+r.active.capacity()*sizeof(Id);
+}
+
 template<bool Packed>
-void score(const Layout& l,Builder& builder,BuildStats& stats,U pair_limit) {
+void score(const Layout& l,Builder& builder,BuildStats& stats,U pair_limit,BuildOrder mode) {
     Work total;
     auto start=Clock::now();
     full_pass<Packed>(l,total);
     stats.degrees_ms=ms(start);
     check(!pair_limit || total.edges2/2<=pair_limit,"class pair limit exceeded");
+    start=Clock::now();
+    SourceOrder plan(l,mode,stats);
+    stats.plan_ms=ms(start);
     Work work;
     start=Clock::now();
-    Batch<Packed> batch(l);
-    for (U i=0;i<l.c.size.size();i+=WIDTH)
-        batch.run(Id(i),work,nullptr,[&](Id u,Id v,Id common){builder.submit(u,v,common);});
+    if constexpr (Packed) {
+        if (stats.width==256) process<true,256>(l,builder,stats,work,plan);
+        else if (stats.width==64) process<true,64>(l,builder,stats,work,plan);
+        else process<true,WIDTH>(l,builder,stats,work,plan);
+    } else process<false,WIDTH>(l,builder,stats,work,plan);
     stats.scoring_ms=ms(start)-stats.forest_ms;
     check(work.pairs==total.edges2/2,"class edge count mismatch");
     stats.pairs=work.pairs;
     stats.probes=work.probes;
     stats.rights=work.rights;
     stats.containment=work.containment;
+    stats.common_sum=work.sum_common;
+    stats.left_ms=work.left_ms;
+    stats.contains_ms=work.contains_ms;
+    stats.right_ms=work.right_ms-work.contains_ms;
+    stats.intersection_ms=work.score_ms;
+    stats.top_ms=work.submit_ms-stats.forest_ms;
+    stats.right_items=work.right_items;
+    stats.external=work.external;
+    stats.local_pairs=work.local_pairs;
+    check(work.local_pairs+work.external+work.containment==work.pairs,"pair partition changed");
+    if (mode==BuildOrder::Auto) {
+        const auto& e=stats.estimates[stats.selected];
+        check(e.builds==work.rights && e.items==work.right_items,"schedule estimate mismatch");
+    }
 }
 } // namespace
 
 Certificate Certificate::build(const FactorIndex& f,const std::string& name,Id maximum,
-                               Mode mode,BuildStats& stats,U pair_limit) {
+                               Mode mode,BuildStats& stats,U pair_limit,BuildOrder order,unsigned width) {
     check(maximum>=2,"M must include self and be at least 2");
+    check(order==BuildOrder::Original || mode==Mode::Owner,"scheduling experiment requires owner");
     stats={};
+    check(width==WIDTH || ((width==64 || width==256) && mode==Mode::Owner),
+          "supported widths: 32, and 64 or 256 for owner");
+    stats.width=width;
     auto start=Clock::now();
     Classes c(f);
     stats.classes=c.size.size();
@@ -148,8 +259,8 @@ Certificate Certificate::build(const FactorIndex& f,const std::string& name,Id m
             start=Clock::now();
             Layout layout(c,mode);
             stats.layout_ms=ms(start);
-            if (mode==Mode::Raw) score<false>(layout,builder,stats,pair_limit);
-            else score<true>(layout,builder,stats,pair_limit);
+            if (mode==Mode::Raw) score<false>(layout,builder,stats,pair_limit,order);
+            else score<true>(layout,builder,stats,pair_limit,order);
         }
         output.edges=builder.finish();
     }
