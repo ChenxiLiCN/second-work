@@ -20,7 +20,8 @@ from test_factor_class_model import posting_graph
 from v3a13_certificate import Certificate,half_rows
 
 MODES=(("original",32),("grouped",32),("cost",32),("auto",32),
-       ("original",64),("original",256),("auto",256))
+       ("original",64),("original",256),("auto",256),
+       ("grouped",64),("grouped",256),("cost",256))
 
 
 def oracle(rows):
@@ -79,6 +80,16 @@ def oracle(rows):
                          for w,ds in demands.items()}
 
 
+class RoundTests(unittest.TestCase):
+    def test_balanced(self):
+        for shift in range(6):
+            runs=[suite.schedule(j,shift,True) for j in range(6)]
+            for arm in suite.CONFIRM:
+                self.assertEqual({r.index(arm)//2 for r in runs[:3]},{0,1,2})
+                self.assertEqual({r.index(arm) for r in runs},set(range(6)))
+            self.assertEqual(len({(x,y) for r in runs for x,y in zip(r,r[1:])}),30)
+
+
 @unittest.skipUnless(os.getenv("A13_ORDER_BIN"),"build a13 first")
 class Tests(unittest.TestCase):
     def setUp(self):
@@ -119,8 +130,9 @@ class Tests(unittest.TestCase):
                 self.assertEqual(int(d["block_width"]),width)
                 out[name]=d
             for k in ("right_items","right_builds"):
-                self.assertLessEqual(int(out["original256"][k]),int(out["original64"][k]))
-                self.assertLessEqual(int(out["original64"][k]),int(out["original32"][k]))
+                for order in ("original","grouped"):
+                    self.assertLessEqual(int(out[order+"256"][k]),int(out[order+"64"][k]))
+                    self.assertLessEqual(int(out[order+"64"][k]),int(out[order+"32"][k]))
             if verify:
                 # Compare contents, not just final size. Include ambiguous ties.
                 idx=Certificate.build(rows,maximum,width=32)[0].pack()
@@ -186,6 +198,36 @@ class Tests(unittest.TestCase):
                 self.assertEqual((info["builds"],info["variants"]),(10,5))
                 self.assertFalse(any(n.endswith((".bri",".a13",".txt")) for n in arc.getnames()))
                 self.assertEqual(json.load(arc.extractfile(name+"/toy/input.json"))["previous"],suite.digest(cert))
+            with patch.object(suite.platform,"system",return_value="Linux"), \
+                 patch.dict(os.environ,dict(RESULT_ROOT=tmp,A13_ORDER_ROUNDS="3",
+                                            A13_CASES=str(cfg),A13_DATASET="")), \
+                 patch.object(suite,"compile_order",return_value=self.bins), \
+                 patch.object(full,"measured",measure):
+                self.assertEqual(suite.main(True),0)
+            with tarfile.open(next(root.glob("*-a13-confirm-*.tar.gz"))) as arc:
+                name=next(root.glob("*-a13-confirm-*/status.json")).parent.name
+                info=json.load(arc.extractfile(name+"/status.json"))
+                self.assertTrue(info["all_passed"])
+                self.assertEqual((info["builds"],info["variants"],info["paired_rows"]),(18,6,21))
+                def table(filename):
+                    data=arc.extractfile(name+"/"+filename).read().decode().splitlines()
+                    return list(csv.DictReader(data,delimiter="\t"))
+                builds=table("builds.tsv")
+                self.assertEqual(len(builds),18)
+                self.assertTrue(all(r["certificate_sha256"]==suite.digest(cert) for r in builds))
+                self.assertEqual(len(table("summary.tsv")),6)
+                self.assertEqual(len(table("paired.tsv")),21)
+                self.assertFalse(any(n.endswith((".bri",".a13",".txt")) for n in arc.getnames()))
+                typed=[{k:(int(v) if v.isdigit() else v) for k,v in t.items()} for t in builds]
+                for r in typed:
+                    for key in suite.TIMES+("child_cpu_ms","process_ms"):
+                        r[key]=float(r[key])
+                suite.validate(typed,3,True)
+                for key in ("predicted_items_1","predicted_builds_3","position","common_sum"):
+                    tampered=[dict(r) for r in typed]
+                    next(r for r in tampered if r["variant"]=="auto256")[key]+=1
+                    with self.assertRaises(ValueError):
+                        suite.validate(tampered,3,True)
 
     @unittest.skipUnless(os.getenv("A13_ORDER_CSV"),"optional paired verification")
     def test_paired(self):
