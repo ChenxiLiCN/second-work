@@ -36,6 +36,11 @@ struct Certificate {
                              U pair_limit=0,BuildOrder order=BuildOrder::Original,unsigned width=WIDTH);
     void save(const fs::path&) const;
     static Certificate load(const fs::path&);
-    PscanOnFliResult query(const SimilarityThreshold&,Id,QueryStats&) const;
+    // Both A14 operations require a complete top-list + residual forest build.
+    void shrink(Id target,BuildStats&);
+    bool covers(Id mu,bool extend=false) const {
+        return mu>=2 && U(mu)<=U(maximum)+U(extend);
+    }
+    PscanOnFliResult query(const SimilarityThreshold&,Id,QueryStats&,bool extend=false) const;
 };
 } // namespace hinscan::a13

@@ -9,7 +9,9 @@ struct Link {Id v,common;};
 // At most M-1 directed links per row, plus one residual spanning forest.
 // The scorer delivers every unordered adjacent class pair exactly once.
 class Builder {
-    const Classes& c;
+    // Replay also works without a FactorIndex or witness expansion.
+    struct ClassView { const std::vector<Id>& size; const std::vector<Id>& degree; };
+    ClassView c;
     const Id maximum;
     BuildStats& stats;
     std::vector<std::vector<Link>> tops;
@@ -77,8 +79,8 @@ class Builder {
         return true;
     }
 public:
-    Builder(const Classes& graph,Id m,BuildStats& s)
-        :c(graph),maximum(m),stats(s),tops(c.size.size()),votes(c.size.begin(),c.size.end()) {
+    Builder(const std::vector<Id>& size,const std::vector<Id>& degree,Id m,BuildStats& s)
+        :c{size,degree},maximum(m),stats(s),tops(c.size.size()),votes(c.size.begin(),c.size.end()) {
         buffer.reserve(c.size.size());
     }
     void submit(Id i,Id j,Id common) {
@@ -254,7 +256,7 @@ Certificate Certificate::build(const FactorIndex& f,const std::string& name,Id m
     output.path=name;
     output.maximum=maximum;
     {
-        Builder builder(c,maximum,stats);
+        Builder builder(c.size,c.degree,maximum,stats);
         {
             start=Clock::now();
             Layout layout(c,mode);
@@ -360,8 +362,25 @@ Certificate Certificate::load(const fs::path& file) {
     return idx;
 }
 
-PscanOnFliResult Certificate::query(const SimilarityThreshold& eps,Id mu,QueryStats& stats) const {
-    check(mu>=2 && mu<=maximum,"mu outside certificate range");
+void Certificate::shrink(Id target,BuildStats& stats) {
+    check(target>=2 && target<maximum,"target M must be smaller than source M");
+    stats={};
+    stats.classes=size.size();
+    stats.pairs=edges.size();
+    // Under the same total edge order, lowering M only removes protected
+    // edges. Every new forest edge was previously protected or in the forest.
+    Builder replay(size,degree,target,stats);
+    for (const Edge& e:edges) replay.submit(e.u,e.v,e.common);
+    auto reduced=replay.finish();
+    check(reduced.size()<=edges.size(),"replay increased edge count");
+    edges=std::move(reduced);
+    maximum=target;
+}
+
+PscanOnFliResult Certificate::query(const SimilarityThreshold& eps,Id mu,QueryStats& stats,bool extend) const {
+    // Every omitted active edge has an active residual path. Its endpoints
+    // have M protected votes plus at least one distinct forest neighbor.
+    check(covers(mu,extend),"mu outside certificate range");
     check(eps.numerator && eps.numerator<=eps.denominator,"bad epsilon");
     stats={};
     auto start=Clock::now();

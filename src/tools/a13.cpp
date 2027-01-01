@@ -105,7 +105,29 @@ void build(int argc,char** argv) {
              <<"\nbuild_total_ms="<<diff(saved,start)<<'\n';
 }
 
-void query(int argc,char** argv) {
+void shrink(int argc,char** argv) {
+    check(argc==5,"usage: a13 shrink COMPLETE_FILE TARGET_M NEW_FILE");
+    const Id target=minimum(argv[3]);
+    check(!fs::exists(argv[4]),"choose a new certificate file");
+    const auto start=Clock::now();
+    auto index=Certificate::load(argv[2]);
+    const auto source=index.maximum;
+    const auto loaded=Clock::now();
+    BuildStats b;
+    index.shrink(target,b);
+    const auto built=Clock::now();
+    index.save(argv[4]);
+    const auto total=ms(start);
+    std::cout<<"algorithm=a14_shrink\nsource_maximum="<<source<<"\nmaximum="<<target
+             <<"\nreplayed_edges="<<b.pairs<<"\nprotected_edges="<<b.protected_edges
+             <<"\nresidual="<<b.residual<<"\nforest="<<b.forest
+             <<"\nstored_edges="<<index.edges.size()<<"\nindex_bytes="<<fs::file_size(argv[4])
+             <<"\nload_ms="<<std::chrono::duration<double,std::milli>(loaded-start).count()
+             <<"\ncompute_ms="<<std::chrono::duration<double,std::milli>(built-loaded).count()
+             <<"\nbuild_total_ms="<<total<<'\n';
+}
+
+void query(int argc,char** argv,bool extend) {
     check(argc==7 || argc==8,"usage: a13 query FILE PATH EPS MU OUTPUT [fallback.bri]");
     const auto start=Clock::now();
     const std::string path=argv[3],epsilon=argv[4];
@@ -113,16 +135,16 @@ void query(int argc,char** argv) {
     const Id mu=minimum(argv[5]);
     Certificate index;
     if (fs::exists(argv[2])) index=Certificate::load(argv[2]);
-    const bool hit=index.path==path && mu<=index.maximum;
+    const bool hit=index.path==path && index.covers(mu,extend);
     QueryStats stats;
     PscanOnFliResult result;
     double load=ms(start),compute=0;
     if (hit) {
         auto begin=Clock::now();
-        result=index.query(eps,mu,stats);
+        result=index.query(eps,mu,stats,extend);
         compute=ms(begin);
     } else {
-        check(argc==8,"index missing, path mismatch or mu exceeds M; supply matching BRI to fall back");
+        check(argc==8,"index missing, path mismatch or mu exceeds limit; supply matching BRI to fall back");
         index=Certificate{};
         const auto graph=HinGraph::load_binary(argv[7]);
         const auto parsed=parse(graph,path);
@@ -137,7 +159,7 @@ void query(int argc,char** argv) {
     auto output=Clock::now();
     write_pscan_on_fli_results(argv[6],epsilon,mu,result);
     const auto write=ms(output),total=ms(start);
-    std::cout<<"algorithm="<<(hit?"a13_query":"a5_fallback")<<"\nmu="<<mu<<"\nload_ms="<<load
+    std::cout<<"algorithm="<<(hit?(extend?"a14_query":"a13_query"):"a5_fallback")<<"\nmu="<<mu<<"\nload_ms="<<load
              <<"\nvotes_ms="<<stats.votes_ms<<"\nconnect_ms="<<stats.connect_ms
              <<"\nborder_ms="<<stats.border_ms<<"\nroles_expand_ms="<<stats.roles_ms
              <<"\nactive_edges="<<stats.active_edges<<"\ncore_vertices="<<result.stats.core_vertices
@@ -151,7 +173,8 @@ int main(int argc,char** argv) {
         std::cout<<std::setprecision(12);
         const std::string action=argc>1?argv[1]:"";
         if (action=="build") build(argc,argv);
-        else if (action=="query") query(argc,argv);
+        else if (action=="shrink") shrink(argc,argv);
+        else if (action=="query" || action=="query-plus") query(argc,argv,action=="query-plus");
         else if (action=="plan" && argc==3) plan(HinGraph::load_binary(argv[2]));
         else if (action=="project" && argc==5) {
             const auto graph=HinGraph::load_binary(argv[2]);
@@ -161,7 +184,7 @@ int main(int argc,char** argv) {
             write_pscan_binary(argv[4],adj);
             std::cout<<"materialize_ms="<<s.materialization_milliseconds
                      <<"\nprojected_edges="<<s.undirected_edges<<'\n';
-        } else throw std::invalid_argument("usage: a13 plan BRI | build ... | query ... | project BRI PATH OUTPUT");
+        } else throw std::invalid_argument("usage: a13 plan BRI | build ... | shrink ... | query ... | query-plus ... | project BRI PATH OUTPUT");
         return 0;
     } catch (const std::exception& e) {
         std::cerr<<e.what()<<'\n';
