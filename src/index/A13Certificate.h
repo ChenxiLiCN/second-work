@@ -7,6 +7,15 @@ struct Edge { Id u,v,common; };
 static_assert(sizeof(Edge)==12);
 
 enum class BuildOrder { Original, Grouped, GroupedCost, Auto };
+enum class CacheMode { Off, Classic, Compact, Adaptive, Rank, Benefit };
+struct CacheStats {
+    U bytes=0,rows=0,ranked=0,hits=0,items=0,insert_words=0,restore_words=0;
+    U direct=0,binary=0,locator=0,restore=0,indexed=0,short_probes=0;
+    U expected_hits=0,expected_items=0,expected_short=0,expected_words=0,locator_words=0;
+    U selection=0,requests=0,requested_items=0;
+    double plan_ms=0,fill_ms=0;
+    bool fallback=false;
+};
 struct Estimate {
     U builds=0,items=0;
 };
@@ -19,6 +28,7 @@ struct BuildStats {
     std::array<Estimate,4> estimates{};
     unsigned selected=0,width=WIDTH;
     U scratch_bytes=0;
+    CacheStats cache;
 };
 struct QueryStats {
     U active_edges=0;
@@ -33,7 +43,8 @@ struct Certificate {
     // Only nontrivial original witness postings, with length prefixes.
     std::vector<Id> roles;
     static Certificate build(const FactorIndex&,const std::string&,Id,Mode,BuildStats&,
-                             U pair_limit=0,BuildOrder order=BuildOrder::Original,unsigned width=WIDTH);
+                             U pair_limit=0,BuildOrder order=BuildOrder::Original,unsigned width=WIDTH,
+                             CacheMode cache=CacheMode::Off,U budget=64ULL<<20);
     void save(const fs::path&) const;
     static Certificate load(const fs::path&);
     // Both A14 operations require a complete top-list + residual forest build.

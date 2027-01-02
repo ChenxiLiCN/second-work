@@ -56,7 +56,7 @@ void plan(const HinGraph& graph) {
 }
 
 void build(int argc,char** argv) {
-    check(argc>=7 && argc<=10,"usage: a13 build BRI PATH M owner|raw|hybrid FILE [pair_limit [original|grouped|cost|auto [32|64|256]]]");
+    check(argc>=7 && argc<=12,"usage: a13 build BRI PATH M owner|raw|hybrid FILE [pair_limit [original|grouped|cost|auto [32|64|256 [cache_mode [budget_bytes]]]]]");
     const auto start=Clock::now();
     const Id m=minimum(argv[4]);
     const std::string name=argv[3],label=argv[5];
@@ -73,13 +73,34 @@ void build(int argc,char** argv) {
     auto f=FactorIndex::build(graph,path);
     const auto ready=Clock::now();
     BuildStats b;
-    const auto width=argc==10?number(argv[9]):WIDTH;
+    const auto width=argc>=10?number(argv[9]):WIDTH;
     check(width==32 || width==64 || width==256,"invalid source block width");
-    const auto index=Certificate::build(f,name,m,mode,b,argc>=8?number(argv[7]):0,schedule,unsigned(width));
+    const std::string option=argc>=11?argv[10]:"off";
+    CacheMode cache=CacheMode::Off;
+    if (option=="cache32") cache=CacheMode::Classic;
+    else if (option=="cache16") cache=CacheMode::Compact;
+    else if (option=="adaptive") cache=CacheMode::Adaptive;
+    else if (option=="rank") cache=CacheMode::Rank;
+    else if (option=="benefit") cache=CacheMode::Benefit;
+    else check(option=="off","unknown cache mode");
+    const U budget=argc==12?number(argv[11]):64ULL<<20;
+    const auto index=Certificate::build(f,name,m,mode,b,argc>=8?number(argv[7]):0,schedule,unsigned(width),
+                                        cache,budget);
     const auto built=Clock::now();
     index.save(argv[6]);
     const auto saved=Clock::now();
     auto diff=[](auto x,auto y){return std::chrono::duration<double,std::milli>(x-y).count();};
+    if (cache!=CacheMode::Off) {
+        const auto& s=b.cache;
+        std::cout<<"cache_mode="<<option<<"\ncache_budget="<<budget<<"\ncache_bytes="<<s.bytes
+                 <<"\ncache_fallback="<<s.fallback<<"\ncache_plan_ms="<<s.plan_ms<<"\nfill_ms="<<s.fill_ms
+                 <<"\ncache_rows="<<s.rows<<"\nrank_rows="<<s.ranked<<"\ncache_selection="<<s.selection
+                 <<"\ncache_hits="<<s.hits<<"\nsaved_items="<<s.items<<"\ninsert_words="<<s.insert_words
+                 <<"\nrestore_words="<<s.restore_words<<"\nlocator_words="<<s.locator_words
+                 <<"\noriginal_restore_words="<<s.expected_words<<"\nshort_probes="<<s.short_probes
+                 <<"\ndirect_hits="<<s.direct<<"\nbinary_hits="<<s.binary<<"\nlocator_hits="<<s.locator
+                 <<"\nrestore_hits="<<s.restore<<"\nindex_hits="<<s.indexed<<'\n';
+    }
     std::cout<<"build_order="<<order<<"\nselected_order="<<b.selected
              <<"\nblock_width="<<b.width<<"\nscratch_bytes="<<b.scratch_bytes
              <<"\nplan_ms="<<b.plan_ms<<"\nleft_ms="<<b.left_ms

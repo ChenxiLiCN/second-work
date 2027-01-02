@@ -317,11 +317,12 @@ struct Row {
 };
 
 template<bool Packed>
-void full_pass(const Layout& l,Work& stats) {
+void full_pass(const Layout& l,Work& stats,std::vector<Id>* cells=nullptr) {
     Row<Packed> row(l.domain());
     const auto& c=l.c;
     for (Id i=0;i<c.size.size();++i) {
         row.expand(l,i,stats);
+        if (cells) (*cells)[i]=Id(row.active.size());
         U degree=0,classes=0;
         for (Id k:row.active) {
             if constexpr (Packed) {
@@ -422,8 +423,8 @@ struct Batch {
         for (unsigned i=0;i<PAGE;++i) right.emplace_back(n);
     }
     struct Ignore { void operator()(Id,Id,Id) const {} };
-    template<class Sink=Ignore,class Order=NaturalOrder>
-    void run(Id first,Work& s,Oracle* oracle,Sink consume={},const Order& order={}) {
+    template<class Sink=Ignore,class Order=NaturalOrder,class Cache=void>
+    void run(Id first,Work& s,Oracle* oracle,Sink consume={},const Order& order={},Cache* cache=nullptr) {
         const auto& c=l.c;
         const Id stop=Id(std::min<U>(U(first)+Block,c.size.size()));
         auto start=Clock::now();
@@ -479,18 +480,37 @@ struct Batch {
             }
             const auto ready=Clock::now();
             s.contains_ms+=std::chrono::duration<double,std::milli>(ready-start).count();
+            std::array<bool,PAGE> hits{};
             for (U k=a;k<end;++k) {
                 if (slot[k-a]==none && !needs[k-a].empty()) {
+                    s.external+=needs[k-a].count();
+                    if constexpr (!std::is_void_v<Cache>) {
+                        if (cache->hit(touched[k])) {
+                            hits[k-a]=true;
+                            continue;
+                        }
+                    }
                     const U before=s.chunks+s.ids;
                     right[k-a].expand(l,touched[k],s);
                     s.right_items+=s.chunks+s.ids-before;
-                    s.external+=needs[k-a].count();
+                    if constexpr (!std::is_void_v<Cache>)
+                        cache->fill(touched[k],right[k-a]);
                     ++s.rights;
                 } else s.local_pairs+=needs[k-a].count();
             }
             s.right_ms+=ms(start);
             start=Clock::now();
             for (U k=a;k<end;++k) {
+                if constexpr (!std::is_void_v<Cache>) {
+                    if (hits[k-a]) {
+                        cache->intersect(touched[k],needs[k-a],left,right[k-a],scores[k-a],s);
+                        wanted[touched[k]].each([&](unsigned p) {
+                            s.sum_common+=scores[k-a][p];
+                            ++s.pairs;
+                        });
+                        continue;
+                    }
+                }
                 const auto& r=slot[k-a]!=none ? left[slot[k-a]] : right[k-a];
                 wanted[touched[k]].each([&](unsigned p) {
                     auto& value=scores[k-a][p];

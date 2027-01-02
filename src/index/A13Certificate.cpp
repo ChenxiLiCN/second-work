@@ -1,4 +1,5 @@
 #include "index/A13Certificate.h"
+#include "index/A16RowCache.h"
 #include "scan/ScanCommon.h"
 
 namespace hinscan::a13 {
@@ -189,21 +190,25 @@ struct SourceOrder {
     }
 };
 
-template<bool Packed,unsigned Block>
-void process(const Layout& l,Builder& builder,BuildStats& stats,Work& work,const SourceOrder& plan) {
+template<bool Packed,unsigned Block,class Cache=void>
+void process(const Layout& l,Builder& builder,BuildStats& stats,Work& work,const SourceOrder& plan,
+             Cache* cache=nullptr) {
     Batch<Packed,Block> batch(l);
     for (U i=0;i<l.c.size.size();i+=Block)
-        batch.run(Id(i),work,nullptr,[&](Id u,Id v,Id common){builder.submit(u,v,common);},plan);
+        batch.run(Id(i),work,nullptr,[&](Id u,Id v,Id common){builder.submit(u,v,common);},plan,cache);
     stats.scratch_bytes=batch.wanted.capacity()*sizeof(RequestMask<Block>)+batch.touched.capacity()*sizeof(Id);
     for (const auto* rows:{&batch.left,&batch.right}) for (const auto& r:*rows)
         stats.scratch_bytes+=r.data.capacity()*sizeof(r.data[0])+r.active.capacity()*sizeof(Id);
 }
 
 template<bool Packed>
-void score(const Layout& l,Builder& builder,BuildStats& stats,U pair_limit,BuildOrder mode) {
+void score(const Layout& l,Builder& builder,BuildStats& stats,U pair_limit,BuildOrder mode,
+           CacheMode cache=CacheMode::Off,U budget=0) {
     Work total;
     auto start=Clock::now();
-    full_pass<Packed>(l,total);
+    std::vector<Id> cells;
+    if (cache!=CacheMode::Off) cells.resize(l.c.size.size());
+    full_pass<Packed>(l,total,cells.empty()?nullptr:&cells);
     stats.degrees_ms=ms(start);
     check(!pair_limit || total.edges2/2<=pair_limit,"class pair limit exceeded");
     start=Clock::now();
@@ -212,7 +217,12 @@ void score(const Layout& l,Builder& builder,BuildStats& stats,U pair_limit,Build
     Work work;
     start=Clock::now();
     if constexpr (Packed) {
-        if (stats.width==256) process<true,256>(l,builder,stats,work,plan);
+        if (cache!=CacheMode::Off) {
+            A16RowCache rows(l,plan.rank,plan.cost,cells,cache,budget,stats.cache);
+            start=Clock::now();
+            process<true,64>(l,builder,stats,work,plan,&rows);
+            rows.verify(work);
+        } else if (stats.width==256) process<true,256>(l,builder,stats,work,plan);
         else if (stats.width==64) process<true,64>(l,builder,stats,work,plan);
         else process<true,WIDTH>(l,builder,stats,work,plan);
     } else process<false,WIDTH>(l,builder,stats,work,plan);
@@ -240,8 +250,11 @@ void score(const Layout& l,Builder& builder,BuildStats& stats,U pair_limit,Build
 } // namespace
 
 Certificate Certificate::build(const FactorIndex& f,const std::string& name,Id maximum,
-                               Mode mode,BuildStats& stats,U pair_limit,BuildOrder order,unsigned width) {
+                               Mode mode,BuildStats& stats,U pair_limit,BuildOrder order,unsigned width,
+                               CacheMode cache,U budget) {
     check(maximum>=2,"M must include self and be at least 2");
+    check(cache==CacheMode::Off || (order==BuildOrder::Grouped && width==64 && mode==Mode::Owner),
+          "A16 cache requires owner grouped64");
     check(order==BuildOrder::Original || mode==Mode::Owner,"scheduling experiment requires owner");
     stats={};
     check(width==WIDTH || ((width==64 || width==256) && mode==Mode::Owner),
@@ -262,7 +275,7 @@ Certificate Certificate::build(const FactorIndex& f,const std::string& name,Id m
             Layout layout(c,mode);
             stats.layout_ms=ms(start);
             if (mode==Mode::Raw) score<false>(layout,builder,stats,pair_limit,order);
-            else score<true>(layout,builder,stats,pair_limit,order);
+            else score<true>(layout,builder,stats,pair_limit,order,cache,budget);
         }
         output.edges=builder.finish();
     }
